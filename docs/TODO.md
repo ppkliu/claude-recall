@@ -25,17 +25,23 @@
 - [ ] 首次 commit 前掃描：金鑰、個人資訊、工具品牌字樣
 - [x] 設定 remote：`git@github.com:ppkliu/claude-recall.git`（只 commit，不自動 push）
 
-## 第二階段：分段壓縮（需確認後再做）
+## 第二階段：冷熱分層備份＋SQLite 搜尋（評估見 [PHASE2_EVAL.md](PHASE2_EVAL.md)）
 
-- [ ] 確認 `python:3.14-alpine` 內建 `compression.zstd`；改映像檔版本
-- [ ] 備份由 gzip 改為逐檔 zstd（`raw/*.jsonl.zst`）
-- [ ] 驗證新備份與舊 `.gz` 解開後逐位元組一致，之後把 `.gz` 移到 `bak/`
-- [ ] 建立 `catalog.json`：每段對話的專案、標題、起訖時間、月份、檔案位置
-- [ ] 實作每月封存：上個月 hot → `cold/<YYYY-MM>/`（md 合併成一個 zst、raw 使用月字典）
-- [ ] 封存後被續用的對話保留在 hot
-- [ ] 網頁讀取 cold 資料：單一對話只解開自己的檔，搜尋只解開範圍內的月份
-- [ ] 搜尋加時間範圍篩選（月份）
-- [ ] 量測：備份總大小、單月搜尋耗時、容器記憶體
+- [x] 第一版評估：zstd（2026-12-11）
+- [x] 第二版評估：Windows 可開啟格式（gz／zip／tar.xz）實測、SQLite FTS5 實測、SWOT（2026-12-11）
+- [ ] 每月打包工具：上個月 `.gz` → `raw/archive/<YYYY-MM>.tar.xz`（cron 每月 1 日）
+- [ ] 打包後逐檔比對 SHA-256，一致才把 `.gz` 移到 `bak/`
+- [ ] 已打包的對話又更新時，本月照常產生新的 `.gz`
+- [ ] 打包時容器記憶體上限調到 192MB
+- [ ] `search.db`：FTS5 trigram `detail=none`、WAL，匯出時逐檔增量更新
+- [ ] 網頁搜尋改用 SQLite（LIKE），加上月份與專案篩選；沒有索引時退回逐檔掃描
+- [x] 搜尋方案評估：二字詞索引、ripgrep、FTS5、BM25、類似專案（[SEARCH_EVAL.md](SEARCH_EVAL.md)）
+- [ ] 搜尋結果「時間／相關度」排序（命中結果上以 Python 算 BM25）
+- [ ] 匯出時記錄每則訊息的原始行號；對話頁加「查看原始內容」（後台串流解壓、分頁顯示）
+- [ ] 指定月份的深度搜尋：串流解壓原始備份，過濾系統附件，只解析命中行
+- [ ] 對話頁的備份路徑支援「`<月份>.tar.xz` 內的檔案」
+- [ ] README／PLAN 更新備份格式，說明 Windows 10 的開啟方式（7-Zip）
+- [ ] ~~zstd、zip LZMA／bzip2、原始檔存進 SQLite、FTS5 預設斷詞與 contentless~~（實測不符需求，放棄）
 
 ## 第三階段：可選
 
