@@ -14,23 +14,29 @@ Claude Code 把每段對話以 JSON lines 存在 `~/.claude/projects/`。其中�
 
 ## 功能
 
-- **輕量、零依賴**：單一容器，只用 Python 標準函式庫，記憶體約 18MB。
+- **輕量、零依賴**：單一容器，只用 Python 標準函式庫，程式本身約用 20MB 記憶體。
 - **精簡而非單純壓縮**：作者電腦上 810MB 的原始紀錄整理後約 12MB 純文字。保留的內容有：
   - 您的訊息、中途插話、回答提問的內容
   - AI 回覆
   - 每次工具呼叫一行摘要
 
   工具輸出、圖片和思考內容不放進筆記。
-- **完整備份**：每個原始 `.jsonl` 都存一份 gzip（同樣 810MB 壓成 283MB），筆記隨時可以從備份重建。
+- **完整備份，依月份分段**：
+  - 本月每段對話存一個 `.gz`。
+  - 每月 1 日把已結束的月份打包成一個 `.tar.xz`，逐檔比對 SHA-256 後才移開 `.gz`。
+  - 作者的 806MB 紀錄只占 166MB。
+  - 兩種格式 Windows 11 檔案總管都能直接開，筆記也隨時可以從備份重建。
 - **純文字筆記格式**：日期列，接著 `Q 12:41:`、`A 12:41:`，像個人的 `.txt` 筆記。
 - **以複製為主**：每段一鍵複製、複製整段對話，或打開純文字版。
 - **瀏覽**：
   - 專案依最近使用排序，對話依最後活動時間排序。
   - 對話內預設最新訊息在上，按鈕可切換。
   - 每段對話會顯示原始檔、筆記、備份的路徑與同步時間。
-- **搜尋**：可搜全部或單一專案，標示關鍵字並自動捲到第一個符合的位置。
+  - 每則訊息都連到它在原始紀錄的位置，點選後伺服器才解開那一段，可以看到筆記沒保留的工具輸出。
+- **搜尋**：SQLite FTS5 trigram 索引，中英文子字串都能搜，結果與逐筆比對相同。可依月份、專案篩選，依時間或相關度（BM25）排序。
+- **深度搜尋**：掃描原始備份，找出筆記沒保留的內容，例如指令輸出和錯誤訊息。索引結果先出現（毫秒級），接著由近到遠平行掃描各月份，哪個月先完成就先顯示。系統附件與重複注入的文字會被排除。掃描由一支小型 Rust 程式負責（`core/`，在 Docker 映像內編譯），沒有時改用 Python。
 - **深色模式**：預設跟隨系統，可手動切換。
-- **自動同步**：筆記每小時同步，完整備份每天 03:30。
+- **自動同步**：筆記與搜尋索引每小時同步，完整備份每天 03:30，每月 1 日打包已結束的月份。
 - **本機、私密**：網頁只聽 localhost，資料不進 Git。
 
 ## 快速開始（Docker）
@@ -48,7 +54,7 @@ docker compose up -d --build
 
 ## 不用 Docker
 
-需要 Python 3.9 以上。
+需要 Python 3.9 以上。搜尋索引需要 SQLite 3.34 以上；SQLite 較舊時，搜尋會退回逐檔掃描。
 
 ```bash
 python3 export_chats.py          # 筆記寫到 ~/claude-recall-data
@@ -56,7 +62,15 @@ python3 export_chats.py --raw    # 另外寫 gzip 備份
 python3 server.py                # http://127.0.0.1:8787
 ```
 
-`export_chats.py --rebuild` 會忽略時間戳，重新產生全部筆記。
+`export_chats.py --rebuild` 會忽略時間戳，重新產生全部筆記與搜尋索引。`python3 raw_store.py pack` 會立即打包所有已結束的月份。
+
+沒有 Rust 核心也能深度搜尋。想使用時，用穩定版 Rust 編譯（`cd core && cargo build --release`），再把 `RECALL_CORE` 指到 `core/target/release/recall-core`。
+
+測試使用暫存目錄，不會碰到您的資料：
+
+```bash
+python3 -m unittest discover -s tests
+```
 
 ## 設定
 
@@ -68,13 +82,19 @@ python3 server.py                # http://127.0.0.1:8787
 | `UID` / `GID` | `1000` | 容器寫出檔案的擁有者 |
 | `CHAT_SRC` | `~/.claude/projects` | 來源紀錄（不用 Docker 時） |
 | `CHAT_OUT` | `~/claude-recall-data` | 輸出目錄（不用 Docker 時） |
+| `DEEP_WORKERS` | `3` | 深度搜尋同時掃描的月份數 |
+| `RECALL_CORE` | `bin/recall-core` | Rust 核心的位置；設 `RECALL_NO_CORE=1` 改用 Python |
 
 ## 資料結構
 
 ```
 ~/claude-recall-data/
   md/<專案>/<日期>_<session>.md       精簡筆記
-  raw/<專案>/<session>.jsonl.gz       原始紀錄完整備份
+  raw/<專案>/<session>.jsonl.gz       原始備份（本月）
+  raw/archive/<YYYY-MM>.tar.xz       原始備份（已結束的月份）
+  raw/archive/manifest.json          哪段對話在哪個封存檔，含 SHA-256
+  search.db                          搜尋索引（可從 md/ 重建）
+  bak/raw/                           已打包的 .gz，確認後可刪除
   state.json                         最後同步時間
   export.log                         匯出紀錄
   INDEX.md                           所有對話的清單
@@ -88,8 +108,15 @@ Claude Code 刪掉原始對話後，筆記和備份仍會保留。
 |---|---|---|
 | 筆記 | 容器啟動時，之後每小時 | 約 1 小時 |
 | 完整備份 | 每天 03:30 | 約 24 小時 |
+| 每月封存 | 每月 1 日 04:30 | 只處理已結束的月份 |
 
-排程設定在 [`crontab`](crontab)。
+排程設定在 [`crontab`](crontab)。月份已打包後才又續用的對話，會在本月另存一份新的 `.gz`。
+
+## 在 Windows 開啟備份
+
+- `.gz` 和 `.tar.xz` 可以直接用 Windows 11 23H2 以後的檔案總管開啟。
+- Windows 10 請用 7-Zip。
+- `.tar.xz` 是整個串流一起壓縮，開啟較大的月份要等幾秒。
 
 ## 安全
 
@@ -103,9 +130,11 @@ Claude Code 刪掉原始對話後，筆記和備份仍會保留。
 
 - [x] Claude Code 對話備份、精簡與本機網頁閱讀
 - [ ] 支援 OpenAI Codex CLI 對話
-- [ ] 依月份分段的 zstd 壓縮：搜尋時只解開需要的月份（備份預估從 283MB 降到 140–150MB）
+- [x] 每月 `.tar.xz` 封存、SQLite 搜尋索引、原始備份深度搜尋、點選才解壓的原始內容頁
+- [x] 深度搜尋涵蓋全部月份：平行、由近到遠、邊找邊顯示，Rust 核心
+- [ ] 深度搜尋：網頁加上專案篩選與分頁
 
-設計文件：[docs/PLAN.md](docs/PLAN.md)、[docs/TODO.md](docs/TODO.md)。
+設計文件：[docs/PLAN.md](docs/PLAN.md)、[docs/TODO.md](docs/TODO.md)、[docs/PHASE2_RESULT.md](docs/PHASE2_RESULT.md)。
 
 ## 說明
 

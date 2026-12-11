@@ -14,18 +14,20 @@ Claude Code stores every session as JSON lines under `~/.claude/projects/`. Most
 
 ## Features
 
-- **Lightweight, no dependencies**: one container, Python standard library only. About 18 MB of RAM in use.
+- **Lightweight, no dependencies**: one container, Python standard library only. The program itself uses about 20 MB of memory.
 - **Distilled, not just compressed**: on the author's machine, 810 MB of raw logs became about 12 MB of plain text. It keeps your messages, mid-task interjections, answers to the assistant's questions, the assistant's replies, and one line per tool call. Tool output, images, and thinking blocks are left out of the notes.
-- **Full raw backup**: a gzip copy of every original `.jsonl` (283 MB for the same 810 MB). Notes can be rebuilt from it at any time.
+- **Full raw backup, split by month**: the current month keeps one `.gz` per session. On the 1st of each month, the finished months are packed into one `.tar.xz` per month, and every file is checked by SHA-256 before the `.gz` files are moved aside. The author's 806 MB of logs take 166 MB. Both formats open in Windows 11 File Explorer, and notes can be rebuilt from the backup at any time.
 - **Plain-text note format**: a date line, then `Q 12:41:` and `A 12:41:`, like a personal `.txt` log.
 - **Built for copying**: copy one block, the whole thread, or open the plain-text version.
 - **Browsing**:
   - Projects are sorted by most recent use, sessions by last activity.
   - Inside a session, newest messages come first by default, with a button to switch.
   - Each session shows the paths of its raw log, its notes file, and its backup, with their sync times.
-- **Search**: full-text search across all projects or one project, with highlighting and auto-scroll to the first match.
+  - Every message links to its place in the raw log. The server decompresses only that part when you click it, so you can see the tool output the notes leave out.
+- **Search**: a SQLite FTS5 trigram index, so Chinese and English substrings both work, with the same results as a full scan. Filter by month or project, and sort by time or by relevance (BM25).
+- **Deep search**: scan the raw backups for what the notes leave out, such as command output and error messages. Index results appear first, in milliseconds. Then months are scanned in parallel, newest first, and each month shows up as soon as it is done. System attachments and repeated injected text are filtered out. The scanner is a small Rust program (`core/`, built inside the Docker image), with a pure-Python fallback.
 - **Dark mode**: follows the system setting by default, with a toggle.
-- **Runs on its own**: notes sync every hour, and the full backup runs daily at 03:30.
+- **Runs on its own**: notes and the search index sync every hour, the full backup runs daily at 03:30, and finished months are packed on the 1st.
 - **Local and private**: the web page listens on localhost only, and your data never enters Git.
 
 ## Quick start (Docker)
@@ -43,7 +45,7 @@ Create the data directory yourself before the first start. If it is missing, Doc
 
 ## Without Docker
 
-Requires Python 3.9 or later.
+Requires Python 3.9 or later. The search index needs SQLite 3.34 or later; with an older SQLite, search falls back to scanning the notes.
 
 ```bash
 python3 export_chats.py          # write notes to ~/claude-recall-data
@@ -51,7 +53,15 @@ python3 export_chats.py --raw    # also write the gzip backup
 python3 server.py                # http://127.0.0.1:8787
 ```
 
-`export_chats.py --rebuild` regenerates every note and ignores timestamps.
+`export_chats.py --rebuild` regenerates every note and the search index, ignoring timestamps. `python3 raw_store.py pack` packs every finished month now.
+
+Deep search works without the Rust core. To use it, build it with stable Rust (`cd core && cargo build --release`) and point `RECALL_CORE` at `core/target/release/recall-core`.
+
+Tests use temporary directories and never touch your data:
+
+```bash
+python3 -m unittest discover -s tests
+```
 
 ## Configuration
 
@@ -63,13 +73,19 @@ python3 server.py                # http://127.0.0.1:8787
 | `UID` / `GID` | `1000` | Owner of the files the container writes |
 | `CHAT_SRC` | `~/.claude/projects` | Source logs (when run without Docker) |
 | `CHAT_OUT` | `~/claude-recall-data` | Output directory (when run without Docker) |
+| `DEEP_WORKERS` | `3` | Months scanned at the same time by deep search |
+| `RECALL_CORE` | `bin/recall-core` | Path to the Rust core; set `RECALL_NO_CORE=1` to use the Python scanner |
 
 ## Data layout
 
 ```
 ~/claude-recall-data/
   md/<project>/<date>_<session>.md       distilled notes
-  raw/<project>/<session>.jsonl.gz       full backup of the raw logs
+  raw/<project>/<session>.jsonl.gz       raw backup, current month
+  raw/archive/<YYYY-MM>.tar.xz           raw backup, finished months
+  raw/archive/manifest.json              which session is in which archive, with SHA-256
+  search.db                              search index (rebuildable from md/)
+  bak/raw/                               .gz files already packed; delete after checking
   state.json                             last sync times
   export.log                             export history
   INDEX.md                               list of every session
@@ -83,8 +99,15 @@ Notes and backups are never deleted, even after Claude Code removes the original
 |---|---|---|
 | Notes | at container start, then every hour | about 1 hour |
 | Raw backup | daily at 03:30 | about 24 hours |
+| Monthly archive | 1st of each month at 04:30 | finished months only |
 
-The schedule lives in [`crontab`](crontab).
+The schedule lives in [`crontab`](crontab). A session that continues after its month was packed keeps a fresh `.gz` in the current month.
+
+## Opening backups on Windows
+
+- `.gz` and `.tar.xz` open directly in Windows 11 23H2 or later File Explorer.
+- On Windows 10, use 7-Zip.
+- The `.tar.xz` files are compressed as one stream. Opening a large month takes a few seconds.
 
 ## Security
 
@@ -98,9 +121,11 @@ Conversations can contain pasted keys and passwords.
 
 - [x] Claude Code session backup, distillation, and local web reader
 - [ ] OpenAI Codex CLI session support
-- [ ] Monthly segmented compression with zstd: decompress only the months a search needs (about 283 MB to 140 to 150 MB for backups)
+- [x] Monthly `.tar.xz` archives, SQLite search index, deep search in raw backups, raw view on demand
+- [x] Deep search across all months: parallel, newest first, streamed to the page, Rust core
+- [ ] Deep search: project filter and paging in the web page
 
-Design notes (Traditional Chinese): [docs/PLAN.md](docs/PLAN.md), [docs/TODO.md](docs/TODO.md).
+Design notes (Traditional Chinese): [docs/PLAN.md](docs/PLAN.md), [docs/TODO.md](docs/TODO.md), [docs/PHASE2_RESULT.md](docs/PHASE2_RESULT.md).
 
 ## Note
 

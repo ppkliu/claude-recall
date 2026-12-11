@@ -2,7 +2,7 @@
 
 把 VSCode 中 AI 程式助理的對話紀錄（`~/.claude/projects/**/*.jsonl`）長期保存成精簡、可搜尋、方便複製的格式，並用一個輕量容器提供網頁瀏覽。
 
-最後更新：2026-12-11
+最後更新：2026-12-11（第二階段已實作，結果見 [PHASE2_RESULT.md](PHASE2_RESULT.md)）
 
 ---
 
@@ -22,9 +22,10 @@
 ```
 ~/.claude/projects/*.jsonl ──(唯讀掛載)──┐
                                        ▼
-                ┌──────── 容器 claude-recall（python:alpine，≤128MB）────────┐
+                ┌──────── 容器 claude-recall（python:alpine，≤192MB）────────┐
                 │ crond  ─ 每小時  export_chats.py          → md/          │
                 │        ─ 每天03:30 export_chats.py --raw → md/ + raw/    │
+                │        ─ 每月1日  raw_store.py pack → raw/archive/      │
                 │ server.py（http :8787）← 讀 md/、state.json             │
                 └──────────────────────────────────────────────────────────┘
                                        ▼
@@ -35,7 +36,10 @@
 |---|---|---|
 | `~/projllm/sideporj/claude-recall/` | 程式、Dockerfile、compose、文件 | 是 |
 | `~/claude-recall-data/md/<專案>/<日期>_<session>.md` | 精簡檔 | 否 |
-| `~/claude-recall-data/raw/<專案>/<session>.jsonl.gz` | 原始檔完整備份 | 否 |
+| `~/claude-recall-data/raw/<專案>/<session>.jsonl.gz` | 原始備份（本月） | 否 |
+| `~/claude-recall-data/raw/archive/<YYYY-MM>.tar.xz`、`manifest.json` | 原始備份（已結束的月份）與對照表 | 否 |
+| `~/claude-recall-data/search.db` | 搜尋索引（可從 md 重建） | 否 |
+| `~/claude-recall-data/bak/raw/` | 已打包、待使用者確認後刪除的 `.gz` | 否 |
 | `~/claude-recall-data/state.json`、`export.log`、`INDEX.md` | 同步時間、執行紀錄、目錄 | 否 |
 
 資料目錄可用環境變數 `CHAT_DATA` 改位置。
@@ -54,6 +58,7 @@
 | 原始 jsonl | 對話進行中即時寫入 | — |
 | 精簡檔 `md/` | 容器啟動時一次＋每小時第 5 分 | 約 1 小時 |
 | 備份 `raw/*.gz` | 每天 03:30 | 約 24 小時 |
+| 封存 `raw/archive/*.tar.xz` | 每月 1 日 04:30 | 只處理已結束的月份 |
 | 來源被清除 | `cleanupPeriodDays` = 3650 天 | — |
 
 網頁頂部顯示「精簡檔同步／備份」的最後時間。對話頁會列出三個檔案各自的時間，落後時標示「待下次同步」。
@@ -72,10 +77,16 @@
 | 深色模式（預設跟隨系統，按鈕切換） | 完成 |
 | 工具呼叫預設隱藏，可切換 | 完成 |
 | 全文搜尋（全部或單一專案），關鍵字標示並自動捲動 | 完成 |
+| 搜尋索引（FTS5 trigram）、月份與專案篩選、時間／相關度排序 | 完成（第二階段） |
+| 深度搜尋：指定月份掃描原始備份 | 完成（第二階段） |
+| 深度搜尋：全部月份平行、串流顯示，Rust 核心 | 完成（第二階段） |
+| 每則訊息連到原始紀錄，點選才在後台解壓 | 完成（第二階段） |
 
 偏好設定存在瀏覽器 localStorage，不寫到伺服器。
 
-## 6. 壓縮與查詢改進（設計；實測與取捨見 [PHASE2_EVAL.md](PHASE2_EVAL.md)）
+## 6. 壓縮與查詢改進（最初設計，已被取代）
+
+> 本節是最初的 zstd 構想，保留作為紀錄。實測後改為「本月 `.gz`＋舊月份 `.tar.xz`＋SQLite 搜尋索引」，取捨見 [PHASE2_EVAL.md](PHASE2_EVAL.md)、[SEARCH_EVAL.md](SEARCH_EVAL.md)，實作結果見 [PHASE2_RESULT.md](PHASE2_RESULT.md)。
 
 ### 6.1 實測數據（2026-12-11，809MB 原始 jsonl）
 
