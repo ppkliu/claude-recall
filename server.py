@@ -3,7 +3,11 @@
 
 - 首頁：左側專案依最近使用排序，右側對話依最後對話時間排序
 - 對話頁：仿 .txt 的純文字格式，預設最新訊息在上；每段與全文都有「複製」
-- 搜尋：逐檔掃描 Markdown，不建索引
+- 搜尋：SQLite FTS5 trigram 索引（notes_index），可依月份、專案篩選，依時間或相關度排序；
+  沒有索引時退回逐檔掃描
+- 深度搜尋：先送出索引結果，再由近到遠平行掃描各月份的原始備份（Rust 核心 recall-core，
+  沒有時退回 Python 行程），哪個月先完成先顯示；找精簡筆記沒保留的工具輸出等內容
+- 原始內容：每則訊息可連到原始紀錄的那一行，伺服器才在後台串流解壓、只回傳附近的記錄
 - 深色模式、時間順序、工具呼叫顯示與否，都記在瀏覽器 localStorage
 """
 
@@ -11,10 +15,15 @@ import html
 import json
 import os
 import re
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from time import localtime, strftime
 from urllib.parse import parse_qs, quote, urlparse
+
+import notes_index
+import raw_store
+from notes_index import PASTE, parse
 
 DATA = Path(os.environ.get("CHAT_OUT", Path.home() / "claude-recall-data")).resolve()
 ROOT = DATA / "md"
@@ -24,9 +33,6 @@ HOST_SRC = os.environ.get("HOST_SRC", str(SRC))
 HOST_DATA = os.environ.get("HOST_DATA", str(DATA))
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8787"))
-ROLE = {"我": "Q", "我（中途插話）": "Q+", "我（回答提問）": "Q答", "AI": "A", "系統": "系統"}
-HEAD = re.compile(r"^## (\S+)  (?:(\d{4}-\d\d-\d\d) (\d\d:\d\d))?\s*$")
-PASTE = re.compile(r'<\\?/?pasted_content id="([^"]+)">\n?')
 TOOL = "⚙ "
 MAX_HITS = 200
 _meta = {}
@@ -51,6 +57,10 @@ mark{background:var(--mark);color:inherit}.hit{margin:2px 0 2px 16px;font-size:1
 .msgs,.items{display:flex;flex-direction:column}html.rev .msgs,html.rev .items{flex-direction:column-reverse}
 .paths{font-size:13px;border:1px solid var(--line);background:var(--panel);border-radius:4px;padding:6px 10px;margin:6px 0 10px}
 .paths div{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}.paths code{word-break:break-all}
+header select{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-size:13px}
+.opt{font-size:13px;white-space:nowrap}.h a{font-weight:normal;font-size:12px}
+.k{font-weight:bold;color:var(--dim);font-size:13px}.k.q{color:var(--q)}.stat{font-size:13px;color:var(--dim)}
+.deep{display:flex;flex-direction:column}.deep h3,main>h3{margin:22px 0 4px;font-size:16px}
 """
 
 # 在 <head> 先套用偏好，避免頁面閃一下
@@ -73,8 +83,12 @@ function cpall(btn){const rev=C.contains('rev'),out=[];let gs=[...document.query
  for(const g of gs){let bs=[...g.querySelectorAll('.b')].filter(b=>b.offsetParent);if(!bs.length)continue;if(rev)bs.reverse();
   out.push(g.querySelector('.day').textContent);for(const b of bs)out.push(b.dataset.h,b.querySelector('pre').innerText.trim()+'\\n')}
  cp(out.join('\\n'),btn)}
-label();const m=document.querySelector('pre mark');if(m)m.scrollIntoView({block:'center'});
+label();
 """
+
+# 放在頁尾：串流輸出時，頁首的按鈕要先能用，捲到第一個標記則要等內容都到了
+TAIL_JS = "const m=document.querySelector('pre mark');if(m)m.scrollIntoView({block:'center'});"
+BODY = "\0body\0"
 
 
 def esc(text):
@@ -121,28 +135,6 @@ def safe_file(rel):
     return path
 
 
-def parse(path):
-    """Markdown -> (標題, 區塊)。區塊含 who/date/time/text/tags。"""
-    title, current, out = "", None, []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if current is None and not title and line.startswith("# "):
-            title = PASTE.sub("", line[2:]).strip()
-            continue
-        match = HEAD.match(line)
-        if match:
-            who = ROLE.get(match[1], match[1])
-            current = {"who": who, "date": match[2] or "", "time": match[3] or "", "lines": []}
-            out.append(current)
-        elif current is not None:
-            current["lines"].append(line)
-    for block in out:
-        text = "\n".join(block.pop("lines"))
-        # 貼上內容的 id 改成標籤，不留在文字裡
-        block["tags"] = list(dict.fromkeys(m[1] for m in PASTE.finditer(text)))
-        block["text"] = PASTE.sub("", text).strip("\n")
-    return title, out
-
-
 def as_text(title, blocks):
     lines, day = [title, ""], ""
     for block in blocks:
@@ -160,7 +152,22 @@ def sync_state():
         return {}
 
 
-def page(title, body, nav="", query="", proj="", order_button=False):
+def search_options(month, sort, deep):
+    """搜尋列的月份、排序、深度搜尋選項。"""
+    choices = "".join(
+        f'<option value="{esc(m)}"{" selected" if m == month else ""}>{esc(m)}</option>' for m in notes_index.months()
+    )
+    return (
+        f'<select name="m" title="月份"><option value="">全部月份</option>{choices}</select>'
+        f'<select name="sort" title="排序"><option value="time">依時間</option>'
+        f'<option value="rank"{" selected" if sort == "rank" else ""}>依相關度</option></select>'
+        f'<label class="opt" title="先列出索引結果，再由近到遠串流掃描原始備份（未選月份時掃全部月份），'
+        f'可找到工具輸出等精簡筆記沒有的內容">'
+        f'<input type="checkbox" name="deep" value="1"{" checked" if deep else ""}> 深度（原始備份）</label>'
+    )
+
+
+def page(title, body, nav="", query="", proj="", order_button=False, month="", sort="time", deep=False):
     hidden = f'<input type="hidden" name="p" value="{esc(proj)}">' if proj else ""
     scope = f"「{esc(project_name(proj))}」內" if proj else "全部"
     order = '<button id="ord" onclick="flip(\'rev\',\'order\',\'desc\',\'asc\')"></button>' if order_button else ""
@@ -175,12 +182,13 @@ def page(title, body, nav="", query="", proj="", order_button=False):
 <style>{CSS}</style><script>{PREFS}</script></head><body>
 <header><a href="/"><b>對話紀錄</b></a><form action="/">{hidden}
 <input type="search" name="q" value="{esc(query)}" placeholder="搜尋{scope}對話…">
-<button>搜尋</button></form>{order}
+{search_options(month, sort, deep)}<button>搜尋</button></form>{order}
 <label><input type="checkbox" id="tg" onchange="flip('notools','tools','','1')"> 工具呼叫</label>
 <button id="thm" onclick="flip('dark','theme','dark','light')"></button>
 <small title="來源 jsonl → 精簡檔/備份的最後同步時間">{esc(synced)}</small></header>
+<script>{JS}</script>
 <div class="wrap"><nav>{nav}</nav><main>{body}</main></div>
-<script>{JS}</script></body></html>"""
+<script>{TAIL_JS}</script></body></html>"""
 
 
 def nav_html(items, current):
@@ -211,6 +219,133 @@ def listing(items, proj, limit):
         more = f"/?n={limit * 3}" + (f"&p={quote(proj)}" if proj else "")
         out.append(f'<p><a href="{more}">顯示更多（共 {len(shown)} 段）</a></p>')
     return "\n".join(out) or "<p>還沒有匯出的對話。</p>"
+
+
+def marker(query):
+    pattern = re.compile(re.escape(esc(query)), re.I)
+    return lambda text: pattern.sub(lambda m: f"<mark>{m[0]}</mark>", esc(text))
+
+
+def raw_link(md_rel, line, query=""):
+    return f"/raw?f={quote(md_rel)}&line={line}" + (f"&q={quote(query)}" if query else "")
+
+
+def index_search(proj, query, month, sort):
+    result = notes_index.search(query, month=month, proj=proj, sort=sort)
+    mark = marker(query)
+    scope = "".join(
+        f"、{label}「{esc(value)}」" for label, value in (("月份", month), ("專案", project_name(proj))) if value
+    )
+    out = [
+        f"<p>「{esc(query)}」{scope}：{result['total_sessions']} 段對話、{result['hits']} 則訊息 "
+        f"<span class='stat'>（索引查詢 {result['ms']}ms，{'依相關度' if sort == 'rank' else '依時間'}）</span></p>"
+    ]
+    for item in result["sessions"]:
+        out.append(
+            f'<div class="row"><span class="dim">{stamp(item["mtime"], "%Y.%m.%d")}</span> '
+            f'<a href="/v?f={quote(item["file"])}&q={quote(query)}">{esc(item["title"])}</a>'
+            f'<span class="p">{esc(project_name(item["file"].split("/")[0]))} · {item["count"]} 則'
+            + (f" · 分數 {item['score']:.2f}" if sort == "rank" else "")
+            + "</span></div>"
+        )
+        for hit in item["hits"]:
+            link = f' <a href="{raw_link(item["file"], hit["line"], query)}">原始</a>' if hit["line"] else ""
+            out.append(f'<div class="hit"><span class="k">{esc(hit["who"])} {esc(hit["ts"])}</span> {mark(hit["snippet"])}{link}</div>')
+    if result["total_sessions"] > len(result["sessions"]):
+        out.append(f"<p class='dim'>只列出前 {len(result['sessions'])} 段對話。</p>")
+    return "\n".join(out)
+
+
+def md_for(rel):
+    """原始紀錄 rel -> 對應的精簡筆記 rel（找不到回傳 None）。"""
+    proj, stem = rel.split("/")[0], raw_store.stem_of(rel)
+    page = next((ROOT / proj).glob(f"*_{stem}.md"), None) or next((ROOT / proj).glob(f"*_{stem}-sub.md"), None)
+    return page.relative_to(ROOT).as_posix() if page else None
+
+
+def deep_month_html(result, query, mark, titles):
+    """一個月份的深度搜尋結果。titles 在各月份間共用，同一段對話只查一次標題。"""
+    out = [
+        f"<h3>{esc(result['month'])}：{result['unique']} 筆不重複的命中</h3>"
+        f"<p class='stat'>掃描 {result['sessions']} 段對話、{result['scanned_mb']}MB，"
+        f"原始命中 {result['raw_lines']} 行，排除系統附件與重複內容；{result['seconds']} 秒</p>"
+    ]
+    for error in result.get("errors", []):
+        out.append(f"<p class='dim'>讀取失敗：{esc(error)}</p>")
+    for hit in result["hits"]:
+        rel = hit["rel"]
+        if rel not in titles:
+            md = md_for(rel)
+            titles[rel] = (md, meta(ROOT / md)["title"] if md else rel)
+        md, title = titles[rel]
+        link = f"/raw?r={quote(rel)}&line={hit['line']}&q={quote(query)}"
+        out.append(
+            f'<div class="hit"><span class="k">{esc(hit["kind"])} {esc(hit["ts"])}</span> '
+            f'<a href="{link}">{esc(title)}</a> <span class="dim">L{hit["line"]}</span><br>{mark(hit["snippet"])}</div>'
+        )
+    if result["truncated"]:
+        out.append(f"<p class='dim'>只列出前 {len(result['hits'])} 筆。</p>")
+    return "\n".join(out)
+
+
+def deep_stream(proj, query, month):
+    """深度搜尋，邊找邊輸出：月份由近到遠平行掃描，哪個月先完成先送出。
+
+    各月份的區塊以 CSS order 排回「近到遠」，不必等前面的月份；全部完成後才隱藏「搜尋中」。
+    """
+    months = [month] if month else raw_store.available_months(proj)
+    engine = "Rust 核心" if raw_store.core_binary() else "Python 行程"
+    yield (
+        f"<h3>深度搜尋「{esc(query)}」（原始備份）</h3>"
+        f"<p class='stat' id='deep-busy'>搜尋中：{len(months)} 個月份，由近到遠，同時 {raw_store.DEEP_WORKERS} 個（{engine}）…</p>"
+        "<div class='deep'>"
+    )
+    mark, titles, total, started = marker(query), {}, 0, time.perf_counter()
+    try:
+        for done, result in raw_store.deep_search_months(months, query, proj=proj, limit=300 if month else 100):
+            total += result["unique"]
+            body = deep_month_html(result, query, mark, titles)
+            yield f'<section style="order:{months.index(done)}">{body}</section>'
+    except (OSError, RuntimeError) as error:
+        yield f"<p class='dim'>深度搜尋失敗：{esc(error)}</p>"
+    yield (
+        f"</div><style>#deep-busy{{display:none}}</style><p class='stat'>深度搜尋完成：{len(months)} 個月份、"
+        f"{total} 筆不重複的命中，{time.perf_counter() - started:.1f} 秒（{engine}）</p>"
+    )
+
+
+def raw_rel_ok(rel):
+    parts = Path(rel).parts
+    return bool(rel) and rel.endswith(".jsonl") and ".." not in parts and not Path(rel).is_absolute()
+
+
+def raw_view(rel, line, query, backup):
+    title = rel
+    md = md_for(rel)
+    if md:
+        title = meta(ROOT / md)["title"]
+    window = raw_store.read_window(rel, line, prefer_backup=backup)
+    mark = marker(query) if query else esc
+    base = f"/raw?r={quote(rel)}" + (f"&q={quote(query)}" if query else "") + ("&backup=1" if backup else "")
+    nav = (
+        f'<a href="{base}&line={max(1, window["start"] - 60)}">← 往前</a> · '
+        + (f'<a href="{base}&line={window["end"] + 21}">往後 →</a>' if window["more"] else "已到結尾")
+        + (f' · <a href="/v?f={quote(md)}">回到精簡筆記</a>' if md else "")
+    )
+    out = [
+        f"<h2>{esc(title)}</h2><p class='stat'>原始紀錄第 {window['start']}–{window['end']} 行 · 來源：{esc(window['source'])} · "
+        f"讀取 {window['ms']}ms · 略過 {window['skipped']} 筆系統記錄</p><p>{nav}</p>"
+    ]
+    for entry in window["entries"]:
+        here = " ←" if entry["line"] == line else ""
+        cls = " q" if entry["kind"].startswith("我") else ""
+        out.append(
+            f'<div class="b" data-h="{esc(entry["kind"])} {esc(entry["ts"])}">'
+            f'<div class="h"><span class="k{cls}">{esc(entry["kind"])}</span> <span class="dim">{esc(entry["ts"])} · L{entry["line"]}{here}</span>'
+            f' <button onclick="cpb(this)">複製</button></div><pre>{mark(entry["text"])}</pre></div>'
+        )
+    out.append(f"<p>{nav}</p>")
+    return title, "\n".join(out)
 
 
 def search(items, proj, query):
@@ -253,6 +388,16 @@ def paths_html(path):
         ("精簡", path, f"{HOST_DATA}/md/{proj}/{path.name}", ""),
         ("備份", DATA / "raw" / proj / f"{sid}.jsonl.gz", f"{HOST_DATA}/raw/{proj}/{sid}.jsonl.gz", "尚未備份（每天 03:30）"),
     ):
+        member = raw_store.load_manifest()["members"].get(f"{proj}/{sid}.jsonl") if label == "備份" else None
+        if member and not inner.exists():
+            archive = f"{HOST_DATA}/raw/archive/{member['month']}.tar.xz"
+            rows.append(
+                f'<div><b>備份</b><code>{esc(archive)}</code>'
+                f'<button onclick="cp(this.previousElementSibling.textContent,this)">複製</button>'
+                f'<small>封存檔內的 {esc(proj)}/{esc(sid)}.jsonl · '
+                f'<a href="/raw?r={quote(f"{proj}/{sid}.jsonl")}&line=1&backup=1">從封存檔開啟</a></small></div>'
+            )
+            continue
         if inner.exists():
             when = inner.stat().st_mtime
             note = stamp(when)
@@ -291,10 +436,15 @@ def view(path, query):
             body.append(f'<span class="t">{text}\n</span>' if row.startswith(TOOL) else text + "\n")
         header = f"{block['who']} {block['time']}:"
         tags = "".join(f'<span class="tag" title="貼上內容的 id">貼上 #{esc(t)}</span>' for t in block["tags"])
+        origin = (
+            f'<a href="{raw_link(rel, block["line"])}" title="原始紀錄第 {block["line"]} 行：含工具輸出等完整內容">原始</a>'
+            if block["line"]
+            else ""
+        )
         groups[-1][1].append(
             f'<div class="b{" onlytool" if only_tool else ""}" data-h="{esc(header)}">'
             f'<div class="h{" q" if block["who"].startswith("Q") else ""}">{esc(header)} {tags}'
-            f'<button onclick="cpb(this)">複製</button></div><pre>{"".join(body).rstrip()}</pre></div>'
+            f'<button onclick="cpb(this)">複製</button>{origin}</div><pre>{"".join(body).rstrip()}</pre></div>'
         )
     msgs = "".join(
         f'<section class="g"><div class="day">{day.replace("-", ".")}</div><div class="items">{"".join(items)}</div></section>'
@@ -312,17 +462,61 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_stream(self, html_page, parts):
+        """不帶 Content-Length，邊產生邊送（HTTP/1.0 以關閉連線結束）。
+        使用者離開頁面時關閉產生器，背後的掃描行程也會一併結束。"""
+        head, tail = html_page.split(BODY)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(head.encode("utf-8"))
+            for piece in parts:
+                self.wfile.write(piece.encode("utf-8"))
+                self.wfile.flush()
+            self.wfile.write(tail.encode("utf-8"))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            parts.close()
+
     def do_GET(self):
         url = urlparse(self.path)
         args = {k: v[0] for k, v in parse_qs(url.query).items()}
         proj, query = args.get("p", ""), args.get("q", "").strip()
+        month = args.get("m", "") if re.fullmatch(r"\d{4}-\d\d", args.get("m", "")) else ""
+        sort = "rank" if args.get("sort") == "rank" else "time"
+        deep = args.get("deep") == "1"
         if url.path == "/healthz":
             return self.send(200, "ok", "text/plain")
         items = sessions()
+        opts = {"month": month, "sort": sort, "deep": deep}
         if url.path == "/":
             limit = int(args["n"]) if args.get("n", "").isdigit() and int(args["n"]) > 0 else 80
-            body = search(items, proj, query) if query else listing(items, proj, limit)
-            return self.send(200, page("對話紀錄", body, nav_html(items, proj), query, proj))
+            if query and deep:  # 先送索引結果（毫秒級），再串流各月份的深度搜尋
+                return self.send_stream(
+                    page("對話紀錄", BODY, nav_html(items, proj), query, proj, **opts),
+                    self.deep_parts(proj, query, month, sort),
+                )
+            if not query:
+                body = listing(items, proj, limit)
+            elif notes_index.ready():
+                body = index_search(proj, query, month, sort)
+            else:
+                body = search(items, proj, query)
+            return self.send(200, page("對話紀錄", body, nav_html(items, proj), query, proj, **opts))
+        if url.path == "/raw":
+            rel = args.get("r", "")
+            if not rel and safe_file(args.get("f", "")):
+                folder, name = args["f"].split("/", 1)
+                rel = f"{folder}/{Path(name).stem[11:]}.jsonl"
+            line = int(args["line"]) if args.get("line", "").isdigit() else 1
+            if not raw_rel_ok(rel) or not raw_store.locate(rel)[0]:
+                return self.send(404, "not found", "text/plain")
+            title, body = raw_view(rel, max(1, line), query, args.get("backup") == "1")
+            nav = nav_html(items, rel.split("/")[0])
+            return self.send(200, page(title, body, nav, query, rel.split("/")[0], **opts))
         if url.path in ("/v", "/txt"):
             path = safe_file(args.get("f", ""))
             if not path:
@@ -333,6 +527,12 @@ class Handler(BaseHTTPRequestHandler):
             nav = nav_html(items, path.parent.name)
             return self.send(200, page(title, body, nav, query, path.parent.name, order_button=True))
         return self.send(404, "not found", "text/plain")
+
+    @staticmethod
+    def deep_parts(proj, query, month, sort):
+        if notes_index.ready():
+            yield "<h3>精簡筆記（索引）</h3>" + index_search(proj, query, month, sort)
+        yield from deep_stream(proj, query, month)
 
     def log_message(self, *_):
         pass

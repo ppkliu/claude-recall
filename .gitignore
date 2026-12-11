@@ -11,3 +11,9 @@ INDEX.md
 .env
 __pycache__/
 .ruff_cache/
+*.db
+*.db-wal
+*.db-shm
+*.tar.xz
+core/target/
+.pytest_cache/

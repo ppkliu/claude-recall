@@ -1,0 +1,20 @@
+[package]
+name = "recall-core"
+version = "0.1.0"
+edition = "2021"
+description = "Deep search over raw session logs (plain, .gz, .tar.xz); called by the Python web server."
+license = "Apache-2.0"
+
+[dependencies]
+flate2 = "1"
+memchr = "2"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+tar = "0.4"
+liblzma = { version = "0.4", features = ["static"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true

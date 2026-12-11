@@ -2,27 +2,23 @@
 """把對話 jsonl 匯出成精簡 Markdown。只新增/更新，不刪除已匯出的檔案。
 
 用法: export_chats.py [--raw] [--rebuild]
-  --raw      另存 gzip 原始檔
-  --rebuild  忽略時間戳，重新產生全部 Markdown
+  --raw      另存 gzip 原始檔（已封存且沒有更新的對話略過）
+  --rebuild  忽略時間戳，重新產生全部 Markdown 與搜尋索引
+每則訊息的標題列帶有原始檔行號（<!-- L123 -->），網頁據此連到原始內容。
+匯出後同步搜尋索引 search.db（SQLite 太舊時略過）。
 環境變數 CHAT_SRC / CHAT_OUT 可改來源與輸出位置（容器內使用）。
 """
 
 import gzip
 import json
 import os
-import re
 import shutil
 import sys
 from datetime import datetime
-from pathlib import Path
 
-SRC = Path(os.environ.get("CHAT_SRC", Path.home() / ".claude" / "projects"))
-OUT = Path(os.environ.get("CHAT_OUT", Path.home() / "claude-recall-data"))
-NOISE = re.compile(
-    r"<(system-reminder|ide_opened_file|ide_selection|task-notification)\b[^>]*>"
-    r".*?</\1>",
-    re.S,
-)
+import notes_index
+from raw_store import DATA as OUT
+from raw_store import NOISE, SRC, load_manifest
 
 
 def blocks(content):
@@ -44,18 +40,18 @@ def local_time(stamp):
 
 def convert(path):
     """回傳 (第一則時間, 標題, markdown 段落)。"""
-    parts, title, first, asks, speaker = [], "", "", set(), ""
+    parts, title, first, asks, speaker, number = [], "", "", set(), "", 0
 
     def add(who, stamp, body):
         nonlocal speaker, first
         first = first or stamp
         if who != speaker:
-            parts.append(f"\n## {who}  {local_time(stamp)}\n")
+            parts.append(f"\n## {who}  {local_time(stamp)}  <!-- L{number} -->\n")
             speaker = who
         parts.append(body)
 
     with path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
+        for number, line in enumerate(handle, 1):
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
@@ -117,11 +113,16 @@ def main():
     raw = "--raw" in sys.argv
     rebuild = "--rebuild" in sys.argv
     written = 0
+    archived = load_manifest()["members"]
     for source in sorted(SRC.rglob("*.jsonl")):
         rel = source.relative_to(SRC)
         if raw:
             copy = OUT / "raw" / f"{rel}.gz"
-            if stale(source, copy):
+            member = archived.get(rel.as_posix())
+            fresh = member and member["mtime"] >= source.stat().st_mtime
+            if not copy.exists() and fresh:
+                pass  # 已封存在 .tar.xz 且之後沒有更新
+            elif stale(source, copy):
                 copy.parent.mkdir(parents=True, exist_ok=True)
                 with source.open("rb") as src, gzip.open(copy, "wb") as dst:
                     shutil.copyfileobj(src, dst, 1 << 20)
@@ -161,7 +162,8 @@ def main():
     if raw:
         state["raw"] = now
     state_file.write_text(json.dumps(state, indent=1))
-    print(f"{now} 更新 {written} 個檔案，共 {len(rows)} 段對話 -> {OUT}")
+    index = notes_index.sync(rebuild=rebuild) if notes_index.supported() else "SQLite 太舊，略過"
+    print(f"{now} 更新 {written} 個檔案，共 {len(rows)} 段對話 -> {OUT}；索引 {index}")
 
 
 if __name__ == "__main__":

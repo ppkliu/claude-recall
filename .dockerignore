@@ -1,0 +1,9 @@
+# 建置映像只需要程式；不送編譯產物與測試快取
+.git
+core/target
+__pycache__
+.pytest_cache
+.ruff_cache
+bench
+tests
+docs

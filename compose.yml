@@ -16,4 +16,4 @@ services:
     volumes:
       - ${HOME}/.claude/projects:/src:ro
       - ${CHAT_DATA:-${HOME}/claude-recall-data}:/archive
-    mem_limit: 128m
+    mem_limit: 192m   # 每月 xz 打包時峰值約 113MB
