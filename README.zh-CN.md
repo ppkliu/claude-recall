@@ -110,3 +110,7 @@ Claude Code 删除原始对话后，笔记和备份仍会保留。
 ## 说明
 
 本项目为个人独立开发，与 Anthropic、OpenAI 无关。
+
+## 许可证
+
+本项目采用 [Apache License 2.0](LICENSE) 许可。

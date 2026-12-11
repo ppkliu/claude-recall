@@ -105,3 +105,7 @@ Design notes (Traditional Chinese): [docs/PLAN.md](docs/PLAN.md), [docs/TODO.md]
 ## Note
 
 This is an independent project and is not affiliated with Anthropic or OpenAI.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

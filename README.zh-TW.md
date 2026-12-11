@@ -110,3 +110,7 @@ Claude Code 刪掉原始對話後，筆記和備份仍會保留。
 ## 說明
 
 本專案為個人獨立開發，與 Anthropic、OpenAI 無關。
+
+## 授權
+
+本專案採用 [Apache License 2.0](LICENSE) 授權。
