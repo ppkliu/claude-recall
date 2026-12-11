@@ -1,0 +1,20 @@
+# 格式比較（--memory 128m，python:3.14-alpine）
+{"gz_file": {"mb": 283.0, "files": 199, "sec": 24.8, "read_one": {"month": "2026-11", "file_mb": 224.0, "ms": 1151}, "peak_rss_mb": 24}}
+{"zip_deflate": {"mb": 282.4, "files": 6, "sec": 29.9, "read_one": {"month": "2026-11", "file_mb": 224.0, "ms": 1212}, "peak_rss_mb": 24}}
+{"zip_bzip2": {"mb": 235.5, "files": 6, "sec": 94.6, "read_one": {"month": "2026-11", "file_mb": 224.0, "ms": 9384}, "peak_rss_mb": 30}}
+{"zip_lzma": {"mb": 149.8, "files": 6, "sec": 106.5, "read_one": {"month": "2026-11", "file_mb": 224.0, "ms": 2252}, "peak_rss_mb": 115}}
+{"tar_xz6": {"mb": 141.4, "files": 6, "sec": 124.2, "read_one": {"month": "2026-11", "file_mb": 224.0, "ms": 5407}, "peak_rss_mb": 113}}
+
+# SQLite（第一輪：一般表格／trigram／unicode61）
+{"fts": {"rows": 12191, "text_mb": 11.1, "sqlite": "3.54.1", "plain": {"db_mb": 14.9, "build_s": 0.2, "en_ragflow_like": [1167, 13.8], "cjk3_知識庫_like": [696, 14.5], "cjk2_壓縮_like": [173, 15.2], "none_like": [0, 9.5]}, "fts_trigram": {"db_mb": 54.1, "build_s": 3.3, "en_ragflow_like": [1167, 3.6], "en_ragflow_match": [1167, 0.7], "cjk3_知識庫_like": [696, 2.1], "cjk3_知識庫_match": [696, 0.1], "cjk2_壓縮_like": [173, 19.9], "none_like": [0, 0.1], "none_match": [0, 0.0]}, "fts_unicode61": {"db_mb": 22.7, "build_s": 0.7, "en_ragflow_like": [1167, 19.5], "en_ragflow_match": [1096, 0.1], "cjk3_知識庫_like": [696, 19.3], "cjk3_知識庫_match": [65, 0.0], "cjk2_壓縮_like": [173, 19.7], "cjk2_壓縮_match": [6, 0.0], "none_like": [0, 14.3], "none_match": [0, 0.0]}, "peak_rss_mb": 55}}
+
+# SQLite FTS5 trigram 選項（bench_fts.py）
+truth {'ragflow': 1167, '知識庫': 696, '壓縮': 173}
+trigram                     54.1MB  ragflow/match=1167 1.1ms | ragflow/like=1167 3.7ms | 知識庫/match=696 0.2ms | 知識庫/like=696 1.6ms | 壓縮/like=173 18.1ms
+trigram_detail_column       36.3MB  ragflow/match=不支援 | ragflow/like=1167 2.6ms | 知識庫/match=696 0.1ms | 知識庫/like=696 1.6ms | 壓縮/like=173 16.9ms
+trigram_detail_none         26.5MB  ragflow/match=不支援 | ragflow/like=1167 2.5ms | 知識庫/match=696 0.1ms | 知識庫/like=696 1.6ms | 壓縮/like=173 17.9ms
+trigram_contentless         39.2MB  ragflow/match=1167 0.9ms | ragflow/like=0(錯) 0.7ms | 知識庫/match=696 0.1ms | 知識庫/like=0(錯) 0.1ms | 壓縮/like=0(錯) 0.6ms
+trigram_contentless_none    11.7MB  ragflow/match=不支援 | ragflow/like=0(錯) 0.4ms | 知識庫/match=696 0.1ms | 知識庫/like=0(錯) 0.1ms | 壓縮/like=0(錯) 0.5ms
+
+# Windows 11 25H2 開啟測試（2026-07 月份樣本）
+gz=explorer OK/tar.exe FAIL; zip_deflate=OK/OK(sha256 一致); zip_bzip2=FAIL/OK; zip_lzma=FAIL/OK; tar.xz=OK/OK
