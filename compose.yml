@@ -1,0 +1,19 @@
+# 程式在這個目錄（會進 git），資料在 CHAT_DATA（不進 git，可能含金鑰）
+services:
+  claude-recall:
+    build:
+      context: .
+      args: { UID: "${UID:-1000}", GID: "${GID:-1000}" }
+    image: claude-recall:local
+    container_name: claude-recall
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PORT:-8787}:8787"   # 只開本機
+    environment:
+      TZ: ${TZ:-Asia/Taipei}
+      HOST_SRC: ${HOME}/.claude/projects
+      HOST_DATA: ${CHAT_DATA:-${HOME}/claude-recall-data}
+    volumes:
+      - ${HOME}/.claude/projects:/src:ro
+      - ${CHAT_DATA:-${HOME}/claude-recall-data}:/archive
+    mem_limit: 128m

@@ -1,0 +1,3 @@
+# 精簡檔每小時同步（只處理有變動的對話，通常 1 秒內）；完整備份每天 03:30
+5 * * * * CHAT_SRC=/src CHAT_OUT=/archive /usr/local/bin/python3 /app/export_chats.py >> /archive/export.log 2>&1
+30 3 * * * CHAT_SRC=/src CHAT_OUT=/archive /usr/local/bin/python3 /app/export_chats.py --raw >> /archive/export.log 2>&1

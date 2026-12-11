@@ -1,0 +1,13 @@
+# 對話資料可能含金鑰，一律不進版控
+data/
+md/
+raw/
+*.jsonl
+*.jsonl.gz
+*.zst
+state.json
+export.log
+INDEX.md
+.env
+__pycache__/
+.ruff_cache/
