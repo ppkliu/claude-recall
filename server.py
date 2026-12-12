@@ -15,6 +15,7 @@ import html
 import json
 import os
 import re
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,6 +36,9 @@ HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8787"))
 TOOL = "⚙ "
 MAX_HITS = 200
+# 同時進行的深度搜尋上限。實測（只讀封存檔，容器上限 192MB）：1 個時 anon 峰值 102MB、3 個 151MB、5 個 185MB
+DEEP_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get("DEEP_CONCURRENT", "2"))))
+DEEP_WAIT = 120  # 秒；排隊超過就放棄
 _meta = {}
 
 CSS = """
@@ -292,7 +296,21 @@ def deep_stream(proj, query, month):
     """深度搜尋，邊找邊輸出：月份由近到遠平行掃描，哪個月先完成先送出。
 
     各月份的區塊以 CSS order 排回「近到遠」，不必等前面的月份；全部完成後才隱藏「搜尋中」。
+    同時進行的深度搜尋超過 DEEP_SLOTS 時排隊，避免多個分頁一起查時超過容器的記憶體上限。
     """
+    if not DEEP_SLOTS.acquire(blocking=False):
+        yield "<p class='stat' id='deep-wait'>前面還有其他深度搜尋在進行，排隊中…</p>"
+        if not DEEP_SLOTS.acquire(timeout=DEEP_WAIT):
+            yield f"<p class='dim'>排隊超過 {DEEP_WAIT} 秒，已放棄這次深度搜尋，請稍後再試。</p>"
+            return
+        yield "<style>#deep-wait{display:none}</style>"
+    try:
+        yield from _deep_body(proj, query, month)
+    finally:
+        DEEP_SLOTS.release()
+
+
+def _deep_body(proj, query, month):
     months = [month] if month else raw_store.available_months(proj)
     engine = "Rust 核心" if raw_store.core_binary() else "Python 行程"
     yield (

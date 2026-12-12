@@ -342,6 +342,13 @@ fn noise_regex() -> Regex {
     Regex::new(&pattern).expect("noise regex")
 }
 
+/// 查詢在原始 jsonl 裡的樣子：`"`、`\\`、換行等字元在 JSON 裡會被跳脫，要用跳脫後的字串比對原始位元組。
+/// 與 Python 的 raw_form 相同。
+fn raw_form(needle: &str) -> String {
+    let quoted = serde_json::to_string(needle).unwrap_or_default();
+    quoted[1..quoted.len() - 1].to_string()
+}
+
 fn parse_request(text: &str) -> Result<(Search, Vec<Job>, usize), String> {
     let request: Value = serde_json::from_str(text).map_err(|e| format!("bad request: {e}"))?;
     let query = request.get("query").and_then(Value::as_str).ok_or("missing query")?;
@@ -349,7 +356,7 @@ fn parse_request(text: &str) -> Result<(Search, Vec<Job>, usize), String> {
         return Err("empty query".into());
     }
     let needle = query.to_lowercase();
-    let finder = memmem::Finder::new(needle.as_bytes()).into_owned();
+    let finder = memmem::Finder::new(raw_form(&needle).as_bytes()).into_owned();
     let limit = request.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
     let workers = request.get("workers").and_then(Value::as_u64).unwrap_or(3).max(1) as usize;
     let mut jobs = Vec::new();
@@ -487,6 +494,19 @@ mod tests {
         let att: Value =
             serde_json::from_str(r#"{"type":"attachment","attachment":{"type":"nested_memory"}}"#).unwrap();
         assert!(texts_of(&att, &noise).is_empty());
+    }
+
+    #[test]
+    fn escapes_query_like_json() {
+        assert_eq!(raw_form("\"error\""), "\\\"error\\\"");
+        assert_eq!(raw_form("c:\\users"), "c:\\\\users");
+        assert_eq!(raw_form("記憶體"), "記憶體");
+        let line = serde_json::to_string(&json!({"t": "出現 \"error\" 於 C:\\Users"}))
+            .unwrap()
+            .to_lowercase();
+        for q in ["\"error\"", "c:\\users"] {
+            assert!(line.contains(&raw_form(q)), "{q}");
+        }
     }
 
     #[test]

@@ -301,6 +301,12 @@ def snippet(text, needle, width=80):
     return " ".join(piece.split())
 
 
+def raw_form(needle):
+    """查詢在原始 jsonl 裡的樣子：原始紀錄是 JSON，`"`、`\\`、換行等字元會被跳脫，
+    所以要用跳脫後的字串比對原始位元組，否則查 `"error"`、`C:\\Users` 會漏。"""
+    return json.dumps(needle, ensure_ascii=False)[1:-1].encode("utf-8")
+
+
 def matching_lines(stream, needle, stats):
     """以區塊讀取並在 C 層找 needle（小寫 bytes），產生 (行號, 該行)。
 
@@ -360,7 +366,7 @@ def available_months(proj=""):
 def deep_search(month, query, proj="", limit=300):
     """掃描指定月份的原始紀錄；回傳去重後的命中與統計。"""
     needle = query.lower()
-    raw_needle = needle.encode("utf-8")
+    raw_needle = raw_form(needle)
     started = time.perf_counter()
     targets = month_targets(proj).get(month, [])
     hits, seen, raw_lines, stats = [], set(), 0, {"bytes": 0}
