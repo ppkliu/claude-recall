@@ -25,7 +25,8 @@ Claude Code stores every session as JSON lines under `~/.claude/projects/`. Most
   - Each session shows the paths of its raw log, its notes file, and its backup, with their sync times.
   - Every message links to its place in the raw log. The server decompresses only that part when you click it, so you can see the tool output the notes leave out.
 - **Search**: a SQLite FTS5 trigram index, so Chinese and English substrings both work, with the same results as a full scan. Filter by month or project, and sort by time or by relevance (BM25).
-- **Deep search**: scan the raw backups for what the notes leave out, such as command output and error messages. Index results appear first, in milliseconds. Then months are scanned in parallel, newest first, and each month shows up as soon as it is done. System attachments and repeated injected text are filtered out. The scanner is a small Rust program (`core/`, built inside the Docker image), with a pure-Python fallback.
+- **Deep search**: scan the raw backups for what the notes leave out, such as command output and error messages. Index results appear first, in milliseconds. Deep search then fills in three sections, in this order: thinking and summaries, tool calls, and tool output with subagents. Prompts and answers are left out of these sections because the index already lists them. Within each section, the newest hits come first. Tool calls match on parameter values only, so a parameter name such as `timeout` is not a hit. System attachments and repeated injected text are filtered out. The scanner is a small Rust program (`core/`, built inside the Docker image), with a pure-Python fallback.
+- **Search text store**: the Rust core keeps a filtered, zstd-compressed copy of each session's text (about 23 MB for 806 MB of logs). Deep search finishes in about 0.3–0.5 s instead of about 1 s, and its first section appears in about 0.1 s. Raw view opens in about 20 ms. The store is derived data: a session whose log has changed is read from the backup until the next export rebuilds it.
 - **Dark mode**: follows the system setting by default, with a toggle.
 - **Runs on its own**: notes and the search index sync every hour, the full backup runs daily at 03:30, and finished months are packed on the 1st.
 - **Local and private**: the web page listens on localhost only, and your data never enters Git.
@@ -53,9 +54,9 @@ python3 export_chats.py --raw    # also write the gzip backup
 python3 server.py                # http://127.0.0.1:8787
 ```
 
-`export_chats.py --rebuild` regenerates every note and the search index, ignoring timestamps. `python3 raw_store.py pack` packs every finished month now.
+`export_chats.py --rebuild` regenerates every note and the search index, ignoring timestamps. `python3 raw_store.py pack` packs every finished month now. `python3 raw_store.py text` builds the search text store for sessions that are missing or out of date (`--rebuild` rebuilds all of it); it needs the Rust core.
 
-Deep search works without the Rust core. To use it, build it with stable Rust (`cd core && cargo build --release`) and point `RECALL_CORE` at `core/target/release/recall-core`.
+Deep search works without the Rust core, but without the text store it always scans the raw backups. To use it, build it with stable Rust (`cd core && cargo build --release`) and point `RECALL_CORE` at `core/target/release/recall-core`.
 
 Tests use temporary directories and never touch your data:
 
@@ -76,6 +77,8 @@ python3 -m unittest discover -s tests
 | `DEEP_WORKERS` | `3` | Months scanned at the same time by deep search |
 | `DEEP_CONCURRENT` | `2` | Deep searches allowed at the same time; the rest wait in a queue |
 | `RECALL_CORE` | `bin/recall-core` | Path to the Rust core; set `RECALL_NO_CORE=1` to use the Python scanner |
+| `RECALL_TEXT_LEVEL` | `19` | zstd level of the search text store |
+| `RECALL_TEXT_WORKERS` | `1` | Threads that build the text store; each needs about 40 MB at level 19 |
 
 ## Data layout
 
@@ -86,6 +89,7 @@ python3 -m unittest discover -s tests
   raw/archive/<YYYY-MM>.tar.xz           raw backup, finished months
   raw/archive/manifest.json              which session is in which archive, with SHA-256
   search.db                              search index (rebuildable from md/)
+  text/<project>/<session>.jsonl.rtx     search text store (rebuildable from raw/)
   bak/raw/                               .gz files already packed; delete after checking
   state.json                             last sync times
   export.log                             export history
@@ -98,7 +102,7 @@ Notes and backups are never deleted, even after Claude Code removes the original
 
 | Item | Updated | Maximum delay |
 |---|---|---|
-| Notes | at container start, then every hour | about 1 hour |
+| Notes, search index, search text store | at container start, then every hour | about 1 hour |
 | Raw backup | daily at 03:30 | about 24 hours |
 | Monthly archive | 1st of each month at 04:30 | finished months only |
 
@@ -124,6 +128,7 @@ Conversations can contain pasted keys and passwords.
 - [ ] OpenAI Codex CLI session support
 - [x] Monthly `.tar.xz` archives, SQLite search index, deep search in raw backups, raw view on demand
 - [x] Deep search across all months: parallel, newest first, streamed to the page, Rust core
+- [x] Search text store and results in sections, newest first
 - [ ] Deep search: project filter and paging in the web page
 
 Design notes (Traditional Chinese): [docs/PLAN.md](docs/PLAN.md), [docs/TODO.md](docs/TODO.md), [docs/PHASE2_RESULT.md](docs/PHASE2_RESULT.md).

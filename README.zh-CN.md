@@ -34,7 +34,8 @@ Claude Code 把每段对话以 JSON lines 存在 `~/.claude/projects/`。其中�
   - 每段对话会显示原始文件、笔记、备份的路径与同步时间。
   - 每条消息都链接到它在原始记录中的位置，点击后服务器才解压那一段，可以看到笔记没保留的工具输出。
 - **搜索**：SQLite FTS5 trigram 索引，中英文子串都能搜，结果与逐条比对相同。可按月份、项目筛选，按时间或相关度（BM25）排序。
-- **深度搜索**：扫描原始备份，找出笔记没保留的内容，例如命令输出和错误信息。索引结果先出现（毫秒级），接着由近到远并行扫描各月份，哪个月先完成就先显示。系统附件与重复注入的文字会被排除。扫描由一个小型 Rust 程序负责（`core/`，在 Docker 镜像内编译），没有时改用 Python。
+- **深度搜索**：扫描原始备份，找出笔记没保留的内容，例如命令输出和错误信息。索引结果先出现（毫秒级），接着深度搜索依「思考与摘要 → 工具调用 → 工具输出与子代理」三段补上；提问与回答已由索引列出，不再重复。每段里最新的命中排在最前面。工具调用只比对参数值，所以 `timeout` 这类参数名称不算命中。系统附件与重复注入的文字会被排除。扫描由一个小型 Rust 程序负责（`core/`，在 Docker 镜像内编译），没有时改用 Python。
+- **搜索文字库**：Rust 核心为每段对话另存一份过滤后、zstd 压缩的文字（806 MB 的记录约 23 MB）。深度搜索从约 1 秒降到约 0.3–0.5 秒，第一段约 0.1 秒就出现；原始内容页约 20 毫秒打开。文字库是衍生数据：记录有变动的对话，在下次导出重建前改读备份。
 - **深色模式**：默认跟随系统，可手动切换。
 - **自动同步**：笔记与搜索索引每小时同步，完整备份每天 03:30，每月 1 日打包已结束的月份。
 - **本地、私密**：网页只监听 localhost，数据不进 Git。
@@ -62,9 +63,9 @@ python3 export_chats.py --raw    # 另外写 gzip 备份
 python3 server.py                # http://127.0.0.1:8787
 ```
 
-`export_chats.py --rebuild` 会忽略时间戳，重新生成全部笔记与搜索索引。`python3 raw_store.py pack` 会立即打包所有已结束的月份。
+`export_chats.py --rebuild` 会忽略时间戳，重新生成全部笔记与搜索索引。`python3 raw_store.py pack` 会立即打包所有已结束的月份。`python3 raw_store.py text` 为没有或已过期的对话建立搜索文字库（`--rebuild` 全部重建），需要 Rust 核心。
 
-没有 Rust 核心也能深度搜索。想使用时，用稳定版 Rust 编译（`cd core && cargo build --release`），再把 `RECALL_CORE` 指到 `core/target/release/recall-core`。
+没有 Rust 核心也能深度搜索，但没有文字库，一律扫描原始备份。想使用时，用稳定版 Rust 编译（`cd core && cargo build --release`），再把 `RECALL_CORE` 指到 `core/target/release/recall-core`。
 
 测试使用临时目录，不会碰到你的数据：
 
@@ -85,6 +86,8 @@ python3 -m unittest discover -s tests
 | `DEEP_WORKERS` | `3` | 深度搜索同时扫描的月份数 |
 | `DEEP_CONCURRENT` | `2` | 同时进行的深度搜索上限，其余排队 |
 | `RECALL_CORE` | `bin/recall-core` | Rust 核心的位置；设 `RECALL_NO_CORE=1` 改用 Python |
+| `RECALL_TEXT_LEVEL` | `19` | 搜索文字库的 zstd 等级 |
+| `RECALL_TEXT_WORKERS` | `1` | 建立文字库的线程数；等级 19 时每个约 40 MB |
 
 ## 数据结构
 
@@ -95,6 +98,7 @@ python3 -m unittest discover -s tests
   raw/archive/<YYYY-MM>.tar.xz       原始备份（已结束的月份）
   raw/archive/manifest.json          哪段对话在哪个归档文件，含 SHA-256
   search.db                          搜索索引（可从 md/ 重建）
+  text/<项目>/<session>.jsonl.rtx    搜索文字库（可从 raw/ 重建）
   bak/raw/                           已打包的 .gz，确认后可删除
   state.json                         最后同步时间
   export.log                         导出记录
@@ -107,7 +111,7 @@ Claude Code 删除原始对话后，笔记和备份仍会保留。
 
 | 项目 | 更新时机 | 最长延迟 |
 |---|---|---|
-| 笔记 | 容器启动时，之后每小时 | 约 1 小时 |
+| 笔记、搜索索引、搜索文字库 | 容器启动时，之后每小时 | 约 1 小时 |
 | 完整备份 | 每天 03:30 | 约 24 小时 |
 | 每月归档 | 每月 1 日 04:30 | 只处理已结束的月份 |
 
@@ -133,6 +137,7 @@ Claude Code 删除原始对话后，笔记和备份仍会保留。
 - [ ] 支持 OpenAI Codex CLI 对话
 - [x] 每月 `.tar.xz` 归档、SQLite 搜索索引、原始备份深度搜索、点击才解压的原始内容页
 - [x] 深度搜索涵盖全部月份：并行、由近到远、边找边显示，Rust 核心
+- [x] 搜索文字库、深度搜索结果分段显示、新的在前
 - [ ] 深度搜索：网页加上项目筛选与分页
 
 设计文档（繁体中文）：[docs/PLAN.md](docs/PLAN.md)、[docs/TODO.md](docs/TODO.md)、[docs/PHASE2_RESULT.md](docs/PHASE2_RESULT.md)。
