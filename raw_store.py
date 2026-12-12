@@ -7,9 +7,14 @@
   排除系統附件與注入的說明文字；多個月份平行、由近到遠，哪個月先完成先回傳。
   有 Rust 核心（bin/recall-core）時交給它（執行緒平行、無 GIL），否則用 2–3 個 Python 行程
 
+- 文字庫：text/<對話>.rtx，只存過濾後的文字（約原始的 13%），分 A／B／C 三段、zstd 壓縮，由 Rust 核心建立與讀取；
+  深度搜尋與原始內容頁優先讀它，比原始紀錄舊時退回掃描原始紀錄
+
 用法: raw_store.py pack [YYYY-MM ...]   (不指定月份時，打包本月以前所有尚未封存的月份)
+      raw_store.py text [--rebuild]     (建立或更新文字庫；--rebuild 全部重建)
 """
 
+import fcntl
 import gzip
 import hashlib
 import json
@@ -41,6 +46,14 @@ NOISE = re.compile(
 TEXT_LIMIT = 6000
 CHUNK = 4 * MB
 DEEP_WORKERS = int(os.environ.get("DEEP_WORKERS", "3"))
+TEXT = DATA / "text"  # 搜尋文字庫（可從備份重建）
+TEXT_LEVEL = int(os.environ.get("RECALL_TEXT_LEVEL", "19"))
+TEXT_WORKERS = int(os.environ.get("RECALL_TEXT_WORKERS", "1"))  # 每個 worker 約 40MB（zstd -19），容器上限 192MB
+TEXT_MAGIC = b"RCTXEND1"
+TEXT_VERSION = 1
+# 搜尋與顯示的先後：A 高價值（提問、回答、思考、摘要）、B 工具呼叫、C 工具輸出與子代理
+TIERS = ("A", "B", "C")
+TIER_NAMES = {"A": "提問、回答、思考與摘要", "B": "工具呼叫", "C": "工具輸出與子代理"}
 
 
 # ---------- 位置與月份 ----------
@@ -225,14 +238,16 @@ def texts_of(record):
     kind = record.get("type")
     extra = record.get("attachment") or {}
     if extra.get("type") == "queued_command" and (extra.get("origin") or {}).get("kind") == "human":
-        return [("我（中途插話）", NOISE.sub("", b.get("text", "")).strip()) for b in blocks_of(extra.get("prompt"))]
+        items = [("我（中途插話）", NOISE.sub("", b.get("text", "")).strip()) for b in blocks_of(extra.get("prompt"))]
+        return [(k, t) for k, t in items if t]
     if kind not in ("user", "assistant") or record.get("isMeta"):
         return []
     out = []
+    speaker = "AI" if kind == "assistant" else "摘要" if record.get("isCompactSummary") else "我"
     for block in blocks_of((record.get("message") or {}).get("content")):
         btype = block.get("type")
         if btype == "text":
-            out.append(("我" if kind == "user" else "AI", NOISE.sub("", block.get("text", "")).strip()))
+            out.append((speaker, NOISE.sub("", block.get("text", "")).strip()))
         elif btype == "tool_use":
             args = json.dumps(block.get("input") or {}, ensure_ascii=False, indent=1)
             out.append((f"⚙ {block.get('name')}", args))
@@ -251,10 +266,32 @@ def local_ts(stamp):
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _limit(text):
+    cut = len(text) > TEXT_LIMIT
+    return text[:TEXT_LIMIT] + (f"\n…（截斷，共 {len(text)} 字）" if cut else "")
+
+
 def read_window(rel, line, before=20, after=60, prefer_backup=False):
-    """讀出第 line 行前後的記錄，整理成可讀的項目。只串流到視窗結尾為止。"""
+    """讀出第 line 行前後的記錄，整理成可讀的項目。
+
+    有最新的文字庫時由 Rust 核心從文字庫讀（只解開附近的 frame）；否則串流原始紀錄到視窗結尾為止。
+    prefer_backup（「從封存檔開啟」）一律讀備份。
+    """
+    started = time.perf_counter()
+    binary = None if prefer_backup else core_binary()
+    store = text_fresh(rel) if binary else None
+    if store:
+        request = {"path": str(store), "line": line, "before": before, "after": after}
+        result = subprocess.run([str(binary), "window"], input=json.dumps(request).encode(), capture_output=True)
+        if result.returncode == 0:
+            window = json.loads(result.stdout)
+            for entry in window["entries"]:
+                entry["ts"] = local_ts(entry["ts"])
+                entry["text"] = _limit(entry["text"])
+            window.update(source="文字庫", ms=round((time.perf_counter() - started) * 1000))
+            return window
     start, end = max(1, line - before), line + after
-    entries, started, skipped = [], time.perf_counter(), 0
+    entries, skipped = [], 0
     with open_raw(rel, prefer_backup) as (stream, label):
         for number, raw in enumerate(stream, 1):
             if number < start:
@@ -270,14 +307,8 @@ def read_window(rel, line, before=20, after=60, prefer_backup=False):
             if not items:
                 skipped += 1
             for kind, text in items:
-                cut = len(text) > TEXT_LIMIT
                 entries.append(
-                    {
-                        "line": number,
-                        "ts": local_ts(record.get("timestamp", "")),
-                        "kind": kind,
-                        "text": text[:TEXT_LIMIT] + (f"\n…（截斷，共 {len(text)} 字）" if cut else ""),
-                    }
+                    {"line": number, "ts": local_ts(record.get("timestamp", "")), "kind": kind, "text": _limit(text)}
                 )
         else:
             more = False
@@ -363,13 +394,80 @@ def available_months(proj=""):
     return sorted(month_targets(proj), reverse=True)
 
 
-def deep_search(month, query, proj="", limit=300):
-    """掃描指定月份的原始紀錄；回傳去重後的命中與統計。"""
+def tier_of(kind, rel):
+    """子代理對話整段算 C；否則依種類：工具呼叫 B、工具輸出 C、其餘 A。與 Rust 相同。"""
+    if "/subagents/" in rel or kind == "輸出":
+        return "C"
+    return "B" if kind.startswith("⚙ ") else "A"
+
+
+def _values(value, out):
+    if isinstance(value, dict):
+        for item in value.values():
+            _values(item, out)
+    elif isinstance(value, list):
+        for item in value:
+            _values(item, out)
+    elif isinstance(value, str):
+        out.append(value)
+    else:
+        out.append(json.dumps(value))
+
+
+def match_form(kind, text):
+    """比對用的文字：工具呼叫只比對參數值（避免 `"timeout": 120000` 這類參數名稱的假命中）。"""
+    if kind.startswith("⚙ "):
+        try:
+            parts = []
+            _values(json.loads(text), parts)
+            return " ".join(parts)
+        except ValueError:
+            pass
+    return text
+
+
+def candidates_of(rel, number, record, needle):
+    """一筆原始記錄裡命中的文字，附上段、序號、去重鍵。"""
+    out = []
+    for seq, (kind, text) in enumerate(texts_of(record)):
+        form = match_form(kind, text)
+        if needle in form.lower():
+            out.append(
+                {
+                    "tier": tier_of(kind, rel),
+                    "rel": rel,
+                    "line": number,
+                    "seq": seq,
+                    "ts": record.get("timestamp", ""),
+                    "kind": kind,
+                    "snippet": snippet(form, needle),
+                    "key": hashlib.sha1(text[:4000].encode("utf-8", "replace")).digest(),
+                }
+            )
+    return out
+
+
+def merge_tier(cands, seen, skip, limit):
+    """與 Rust 相同的合併規則：依 (對話, 行號, 序號) 去重、排除 skip 的種類、依時間由新到舊。"""
+    hits = []
+    for c in sorted(cands, key=lambda c: (c["rel"], c["line"], c["seq"])):
+        if c["key"] in seen:
+            continue
+        seen.add(c["key"])
+        if c["kind"] not in skip:
+            hits.append(c)
+    unique = len(hits)
+    hits.sort(key=lambda c: c["ts"], reverse=True)  # 穩定排序
+    return hits[:limit], unique
+
+
+def deep_search(month, query, proj=""):
+    """Python 版：掃描一個月份的原始紀錄，回傳三段的候選結果（尚未合併）。"""
     needle = query.lower()
     raw_needle = raw_form(needle)
     started = time.perf_counter()
     targets = month_targets(proj).get(month, [])
-    hits, seen, raw_lines, stats = [], set(), 0, {"bytes": 0}
+    cands, raw_lines, stats = [], 0, {"bytes": 0}
 
     def scan(rel, stream):
         nonlocal raw_lines
@@ -379,23 +477,7 @@ def deep_search(month, query, proj="", limit=300):
                 record = json.loads(raw)
             except ValueError:
                 continue
-            for kind, text in texts_of(record):
-                if needle not in text.lower():
-                    continue
-                key = hashlib.sha1(text[:4000].encode("utf-8", "replace")).digest()
-                if key in seen:
-                    continue
-                seen.add(key)
-                if len(hits) < limit:
-                    hits.append(
-                        {
-                            "rel": rel,
-                            "line": number,
-                            "ts": local_ts(record.get("timestamp", "")),
-                            "kind": kind,
-                            "snippet": snippet(text, needle),
-                        }
-                    )
+            cands.extend(candidates_of(rel, number, record, needle))
 
     archived = {}
     for rel, kind, path in targets:
@@ -411,14 +493,37 @@ def deep_search(month, query, proj="", limit=300):
                     scan(info.name, tar.extractfile(info))
     return {
         "month": month,
-        "hits": hits,
-        "unique": len(seen),
+        "cands": cands,
         "raw_lines": raw_lines,
+        "bytes": stats["bytes"],
         "sessions": len(targets),
-        "scanned_mb": round(stats["bytes"] / MB, 1),
-        "seconds": round(time.perf_counter() - started, 2),
-        "truncated": len(seen) > limit,
+        "seconds": time.perf_counter() - started,
     }
+
+
+def _tier_events(scanned, skip, limit):
+    """一個月份的掃描結果 -> A、B、C 三個事件（與 Rust 的輸出相同）。"""
+    seen, events = set(), []
+    for tier in TIERS:
+        hits, unique = merge_tier([c for c in scanned["cands"] if c["tier"] == tier], seen, skip, limit)
+        first = tier == "A"  # 原始紀錄掃描的統計算在 A 段
+        events.append(
+            {
+                "tier": tier,
+                "month": scanned["month"],
+                "hits": [{k: h[k] for k in ("rel", "line", "ts", "kind", "snippet")} for h in hits],
+                "unique": unique,
+                "raw_lines": scanned["raw_lines"] if first else 0,
+                "sessions": scanned["sessions"],
+                "store_sessions": 0,
+                "scanned_mb": round(scanned["bytes"] / MB, 1) if first else 0.0,
+                "seconds": round(scanned["seconds"], 2),
+                "truncated": unique > limit,
+                "errors": [],
+                "engine": "python",
+            }
+        )
+    return events
 
 
 def core_binary():
@@ -429,31 +534,40 @@ def core_binary():
     return path if path.is_file() and os.access(path, os.X_OK) else None
 
 
-def deep_search_months(months, query, proj="", workers=DEEP_WORKERS, limit=100, engine="auto"):
-    """依「最近的月份先」搜尋，哪個月先完成就先產生 (月份, 結果)。
+def deep_events(months, query, proj="", workers=DEEP_WORKERS, limit=100, engine="auto", skip=(), store=True):
+    """分段的深度搜尋，產生事件 {tier, month, hits, ...}；命中依時間由新到舊。
 
-    engine：auto（有 Rust 核心就用，否則 Python）、rust、python。兩者結果格式相同。
+    engine：auto（有 Rust 核心就用，否則 Python）、rust、python。三條路徑的結果相同。
+    Rust：依 A → B → C 的順序，每段完成就輸出所有月份；store=True 時有最新文字庫的對話讀文字庫。
+    Python：沒有文字庫可讀，依月份掃描原始紀錄，每個月份完成就輸出它的三段。
+    skip：不列出的種類（索引已經列出的提問與回答）。
     """
     binary = core_binary() if engine in ("auto", "rust") else None
     if engine == "rust" and not binary:
         raise FileNotFoundError("recall-core 不存在；設定 RECALL_CORE 或先建置 core/")
     if binary:
-        yield from _core_months(binary, months, query, proj, workers, limit)
+        yield from _core_events(binary, months, query, proj, workers, limit, skip, store)
     else:
-        yield from _python_months(months, query, proj, workers, limit)
+        yield from _python_events(months, query, proj, workers, limit, skip)
 
 
-def _core_months(binary, months, query, proj, workers, limit):
-    """把各月份要掃的檔案交給 recall-core；它每完成一個月輸出一行 JSON。"""
+def _core_events(binary, months, query, proj, workers, limit, skip, store):
     targets = month_targets(proj)
+    manifest = load_manifest()
+
+    def target(rel, kind, path):
+        item = {"rel": rel, "kind": kind, "path": str(path)}
+        text = text_fresh(rel, kind, path, manifest) if store else None
+        if text:
+            item["text"] = str(text)
+        return item
+
     request = {
         "query": query,
         "limit": limit,
         "workers": workers,
-        "months": [
-            {"month": m, "targets": [{"rel": r, "kind": k, "path": str(p)} for r, k, p in targets.get(m, [])]}
-            for m in months
-        ],
+        "skip_kinds": list(skip),
+        "months": [{"month": m, "targets": [target(*t) for t in targets.get(m, [])]} for m in months],
     }
     proc = subprocess.Popen(
         [str(binary), "deep"],
@@ -465,10 +579,10 @@ def _core_months(binary, months, query, proj, workers, limit):
         proc.stdin.write(json.dumps(request, ensure_ascii=False).encode("utf-8"))
         proc.stdin.close()
         for line in proc.stdout:
-            result = json.loads(line)
-            for hit in result["hits"]:
+            event = json.loads(line)
+            for hit in event["hits"]:
                 hit["ts"] = local_ts(hit["ts"])
-            yield result["month"], result
+            yield event
         error = proc.stderr.read().decode("utf-8", "replace").strip()
         if proc.wait() != 0:
             raise RuntimeError(f"recall-core 失敗：{error}")
@@ -480,25 +594,127 @@ def _core_months(binary, months, query, proj, workers, limit):
         proc.stderr.close()
 
 
-def _python_months(months, query, proj, workers, limit):
+def _python_events(months, query, proj, workers, limit, skip):
     """沒有 Rust 核心時的備援：用行程而不是執行緒，因為逐行解析 JSON 時 GIL 不會釋放。
     每次搜尋才建立行程池（forkserver），閒置時不多占記憶體。
     """
+
+    def events(scanned):
+        for event in _tier_events(scanned, set(skip), limit):
+            for hit in event["hits"]:
+                hit["ts"] = local_ts(hit["ts"])
+            yield event
+
     if workers <= 1 or len(months) <= 1:
         for month in months:
-            yield month, deep_search(month, query, proj, limit)
+            yield from events(deep_search(month, query, proj))
         return
     context = multiprocessing.get_context("forkserver")
     pool = ProcessPoolExecutor(max_workers=min(workers, len(months)), mp_context=context)
     try:
-        futures = {pool.submit(deep_search, month, query, proj, limit): month for month in months}
+        futures = [pool.submit(deep_search, month, query, proj) for month in months]
         for done in as_completed(futures):
-            yield futures[done], done.result()
+            yield from events(done.result())
     finally:  # 使用者離開頁面時，還沒開始的月份不再掃描
         pool.shutdown(wait=False, cancel_futures=True)
 
 
+# ---------- 搜尋文字庫 ----------
+
+
+def text_path(rel):
+    return TEXT / f"{rel}.rtx"
+
+
+def read_text_footer(path):
+    """文字庫檔尾的目錄（純 JSON，不需要 zstd）；壞檔或舊版回傳 None。"""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(-16, os.SEEK_END)
+            tail = handle.read(16)
+            if tail[8:] != TEXT_MAGIC:
+                return None
+            size = int.from_bytes(tail[:8], "little")
+            handle.seek(-16 - size, os.SEEK_END)
+            footer = json.loads(handle.read(size))
+    except (OSError, ValueError):
+        return None
+    return footer if footer.get("version") == TEXT_VERSION else None
+
+
+def _source_size(kind, path, rel, manifest):
+    """原始紀錄目前的大小（未壓縮），用來判斷文字庫是否過期。"""
+    if kind == "source":
+        return path.stat().st_size
+    if kind == "hot":  # gzip 檔尾記錄原始大小（mod 2^32）
+        with open(path, "rb") as handle:
+            handle.seek(-4, os.SEEK_END)
+            return int.from_bytes(handle.read(4), "little")
+    return (manifest["members"].get(rel) or {}).get("size")
+
+
+def text_fresh(rel, kind=None, path=None, manifest=None):
+    """有與原始紀錄一致的文字庫時回傳它的路徑，否則 None。"""
+    store = text_path(rel)
+    if not store.exists():
+        return None
+    manifest = manifest or load_manifest()
+    if kind is None:
+        kind, path = locate(rel, manifest)
+    footer = read_text_footer(store)
+    if not footer or not kind:
+        return None
+    size = _source_size(kind, path, rel, manifest)
+    stored = footer["source_size"] % (1 << 32) if kind == "hot" else footer["source_size"]
+    return store if size == stored else None
+
+
+def sync_text(rebuild=False, workers=TEXT_WORKERS, level=TEXT_LEVEL):
+    """建立或更新文字庫：只處理沒有文字庫或已過期的對話。需要 Rust 核心。"""
+    binary = core_binary()
+    if not binary:
+        return {"skipped": "沒有 recall-core"}
+    TEXT.mkdir(parents=True, exist_ok=True)
+    with open(TEXT / ".lock", "w") as lock:  # 開機補匯出與手動重建同時跑時，只讓一個在建
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"skipped": "另一個文字庫建立正在進行"}
+        return _sync_text(binary, rebuild, workers, level)
+
+
+def _sync_text(binary, rebuild, workers, level):
+    started = time.perf_counter()
+    manifest = load_manifest()
+    jobs = []
+    for rel in all_sessions():
+        kind, path = locate(rel, manifest)
+        if kind and (rebuild or not text_fresh(rel, kind, path, manifest)):
+            jobs.append({"rel": rel, "kind": kind, "path": str(path), "out": str(text_path(rel))})
+    if not jobs:
+        return {"built": 0, "failed": [], "seconds": 0.0}
+    request = {"level": level, "workers": workers, "jobs": jobs}
+    result = subprocess.run([str(binary), "text"], input=json.dumps(request).encode(), capture_output=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"recall-core text 失敗：{result.stderr.decode('utf-8', 'replace').strip()}")
+    done = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    return {
+        "built": sum(1 for d in done if d["ok"]),
+        "failed": [f"{d['rel']}: {d['error']}" for d in done if not d["ok"]],
+        "seconds": round(time.perf_counter() - started, 1),
+    }
+
+
+def text_usage():
+    files = list(TEXT.rglob("*.rtx")) if TEXT.exists() else []
+    return {"files": len(files), "mb": round(sum(f.stat().st_size for f in files) / MB, 1)}
+
+
 def main(argv):
+    if len(argv) >= 2 and argv[1] == "text":
+        result = sync_text(rebuild="--rebuild" in argv)
+        print(datetime.now().isoformat(timespec="seconds"), json.dumps({**result, **text_usage()}, ensure_ascii=False))
+        return 1 if result.get("failed") else 0
     if len(argv) < 2 or argv[1] != "pack":
         print(__doc__)
         return 2

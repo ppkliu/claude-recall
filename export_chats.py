@@ -5,7 +5,7 @@
   --raw      另存 gzip 原始檔（已封存且沒有更新的對話略過）
   --rebuild  忽略時間戳，重新產生全部 Markdown 與搜尋索引
 每則訊息的標題列帶有原始檔行號（<!-- L123 -->），網頁據此連到原始內容。
-匯出後同步搜尋索引 search.db（SQLite 太舊時略過）。
+匯出後同步搜尋索引 search.db（SQLite 太舊時略過），並更新有變動的對話的搜尋文字庫 text/（需要 Rust 核心）。
 環境變數 CHAT_SRC / CHAT_OUT 可改來源與輸出位置（容器內使用）。
 """
 
@@ -17,6 +17,7 @@ import sys
 from datetime import datetime
 
 import notes_index
+import raw_store
 from raw_store import DATA as OUT
 from raw_store import NOISE, SRC, load_manifest
 
@@ -163,7 +164,11 @@ def main():
         state["raw"] = now
     state_file.write_text(json.dumps(state, indent=1))
     index = notes_index.sync(rebuild=rebuild) if notes_index.supported() else "SQLite 太舊，略過"
-    print(f"{now} 更新 {written} 個檔案，共 {len(rows)} 段對話 -> {OUT}；索引 {index}")
+    try:  # 文字庫是衍生資料，失敗不影響匯出；下次匯出會再補
+        text = raw_store.sync_text()
+    except (OSError, RuntimeError) as error:
+        text = {"error": str(error)}
+    print(f"{now} 更新 {written} 個檔案，共 {len(rows)} 段對話 -> {OUT}；索引 {index}；文字庫 {text}")
 
 
 if __name__ == "__main__":

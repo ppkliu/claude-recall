@@ -2,16 +2,18 @@
 name = "recall-core"
 version = "0.1.0"
 edition = "2021"
-description = "Deep search over raw session logs (plain, .gz, .tar.xz); called by the Python web server."
+description = "Deep search and text store for raw session logs (plain, .gz, .tar.xz); called by the Python web server."
 license = "Apache-2.0"
 
 [dependencies]
 flate2 = "1"
 memchr = "2"
 regex = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tar = "0.4"
 liblzma = { version = "0.4", features = ["static"] }
+zstd = "0.13"
 
 [profile.release]
 codegen-units = 1

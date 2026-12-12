@@ -25,8 +25,8 @@ MONTHS = [
 
 def one(month, query):
     started = time.perf_counter()
-    result = raw_store.deep_search(month, query, limit=50)
-    return month, result["unique"], time.perf_counter() - started
+    result = raw_store.deep_search(month, query)
+    return month, len(result["cands"]), time.perf_counter() - started
 
 
 def main():

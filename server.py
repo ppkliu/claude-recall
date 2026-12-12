@@ -5,9 +5,10 @@
 - 對話頁：仿 .txt 的純文字格式，預設最新訊息在上；每段與全文都有「複製」
 - 搜尋：SQLite FTS5 trigram 索引（notes_index），可依月份、專案篩選，依時間或相關度排序；
   沒有索引時退回逐檔掃描
-- 深度搜尋：先送出索引結果，再由近到遠平行掃描各月份的原始備份（Rust 核心 recall-core，
-  沒有時退回 Python 行程），哪個月先完成先顯示；找精簡筆記沒保留的工具輸出等內容
-- 原始內容：每則訊息可連到原始紀錄的那一行，伺服器才在後台串流解壓、只回傳附近的記錄
+- 深度搜尋：先送出索引結果，再分段串流：A 思考與摘要 → B 工具呼叫 → C 工具輸出與子代理；
+  每段裡月份與命中都依時間由新到舊。Rust 核心（recall-core）讀搜尋文字庫，沒有或過期時掃描原始備份；
+  沒有核心時退回 Python 行程
+- 原始內容：每則訊息可連到原始紀錄的那一行，從文字庫（或備份）只讀出附近的記錄
 - 深色模式、時間順序、工具呼叫顯示與否，都記在瀏覽器 localStorage
 """
 
@@ -64,7 +65,7 @@ mark{background:var(--mark);color:inherit}.hit{margin:2px 0 2px 16px;font-size:1
 header select{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-size:13px}
 .opt{font-size:13px;white-space:nowrap}.h a{font-weight:normal;font-size:12px}
 .k{font-weight:bold;color:var(--dim);font-size:13px}.k.q{color:var(--q)}.stat{font-size:13px;color:var(--dim)}
-.deep{display:flex;flex-direction:column}.deep h3,main>h3{margin:22px 0 4px;font-size:16px}
+.deep{display:flex;flex-direction:column}.deep h3,main>h3{margin:22px 0 4px;font-size:16px}.deep h4{margin:12px 0 2px;font-size:14px}
 """
 
 # 在 <head> 先套用偏好，避免頁面閃一下
@@ -267,16 +268,20 @@ def md_for(rel):
     return page.relative_to(ROOT).as_posix() if page else None
 
 
-def deep_month_html(result, query, mark, titles):
-    """一個月份的深度搜尋結果。titles 在各月份間共用，同一段對話只查一次標題。"""
+INDEXED_KINDS = ("我", "AI", "我（中途插話）")  # 精簡筆記（索引）已收的種類，深度搜尋不再重複列出
+
+
+def deep_event_html(event, query, mark, titles):
+    """一段、一個月份的深度搜尋結果。titles 在各區塊間共用，同一段對話只查一次標題。"""
     out = [
-        f"<h3>{esc(result['month'])}：{result['unique']} 筆不重複的命中</h3>"
-        f"<p class='stat'>掃描 {result['sessions']} 段對話、{result['scanned_mb']}MB，"
-        f"原始命中 {result['raw_lines']} 行，排除系統附件與重複內容；{result['seconds']} 秒</p>"
+        f"<h4>{esc(event['month'])}：{event['unique']} 筆</h4>"
+        f"<p class='stat'>{event['sessions']} 段對話（{event['store_sessions']} 段讀文字庫）"
+        + (f"，掃描 {event['scanned_mb']}MB、原始命中 {event['raw_lines']} 行" if event["raw_lines"] else "")
+        + "</p>"
     ]
-    for error in result.get("errors", []):
+    for error in event.get("errors", []):
         out.append(f"<p class='dim'>讀取失敗：{esc(error)}</p>")
-    for hit in result["hits"]:
+    for hit in event["hits"]:
         rel = hit["rel"]
         if rel not in titles:
             md = md_for(rel)
@@ -287,15 +292,15 @@ def deep_month_html(result, query, mark, titles):
             f'<div class="hit"><span class="k">{esc(hit["kind"])} {esc(hit["ts"])}</span> '
             f'<a href="{link}">{esc(title)}</a> <span class="dim">L{hit["line"]}</span><br>{mark(hit["snippet"])}</div>'
         )
-    if result["truncated"]:
-        out.append(f"<p class='dim'>只列出前 {len(result['hits'])} 筆。</p>")
+    if event["truncated"]:
+        out.append(f"<p class='dim'>只列出最新的 {len(event['hits'])} 筆。</p>")
     return "\n".join(out)
 
 
-def deep_stream(proj, query, month):
-    """深度搜尋，邊找邊輸出：月份由近到遠平行掃描，哪個月先完成先送出。
+def deep_stream(proj, query, month, skip=()):
+    """分段的深度搜尋，邊找邊輸出：A（提問、回答、思考、摘要）→ B（工具呼叫）→ C（工具輸出與子代理）。
 
-    各月份的區塊以 CSS order 排回「近到遠」，不必等前面的月份；全部完成後才隱藏「搜尋中」。
+    每段裡月份由新到舊、命中依時間由新到舊。區塊以 CSS order 排位，Python 備援依月份完成的順序送出也不會亂。
     同時進行的深度搜尋超過 DEEP_SLOTS 時排隊，避免多個分頁一起查時超過容器的記憶體上限。
     """
     if not DEEP_SLOTS.acquire(blocking=False):
@@ -305,30 +310,41 @@ def deep_stream(proj, query, month):
             return
         yield "<style>#deep-wait{display:none}</style>"
     try:
-        yield from _deep_body(proj, query, month)
+        yield from _deep_body(proj, query, month, skip)
     finally:
         DEEP_SLOTS.release()
 
 
-def _deep_body(proj, query, month):
+def _deep_body(proj, query, month, skip):
     months = [month] if month else raw_store.available_months(proj)
     engine = "Rust 核心" if raw_store.core_binary() else "Python 行程"
-    yield (
-        f"<h3>深度搜尋「{esc(query)}」（原始備份）</h3>"
-        f"<p class='stat' id='deep-busy'>搜尋中：{len(months)} 個月份，由近到遠，同時 {raw_store.DEEP_WORKERS} 個（{engine}）…</p>"
-        "<div class='deep'>"
+    names = dict(raw_store.TIER_NAMES)
+    if skip:
+        names["A"] = "思考與摘要（提問與回答見上方索引）"
+    heads = "".join(
+        f'<h3 id="tier-{t}" style="order:{i * 1000}">{esc(names[t])}</h3>' for i, t in enumerate(raw_store.TIERS)
     )
-    mark, titles, total, started = marker(query), {}, 0, time.perf_counter()
+    yield (
+        f"<h3>深度搜尋「{esc(query)}」</h3>"
+        f"<p class='stat' id='deep-busy'>搜尋中：{len(months)} 個月份，依「{'→'.join(names.values())}」的順序（{engine}）…</p>"
+        f"<div class='deep'>{heads}"
+    )
+    mark, titles, started = marker(query), {}, time.perf_counter()
+    totals = dict.fromkeys(raw_store.TIERS, 0)
     try:
-        for done, result in raw_store.deep_search_months(months, query, proj=proj, limit=300 if month else 100):
-            total += result["unique"]
-            body = deep_month_html(result, query, mark, titles)
-            yield f'<section style="order:{months.index(done)}">{body}</section>'
+        for event in raw_store.deep_events(months, query, proj=proj, limit=300 if month else 100, skip=skip):
+            totals[event["tier"]] += event["unique"]
+            if not event["unique"] and not event.get("errors"):
+                continue
+            order = raw_store.TIERS.index(event["tier"]) * 1000 + 1 + months.index(event["month"])
+            yield f'<section style="order:{order}">{deep_event_html(event, query, mark, titles)}</section>'
     except (OSError, RuntimeError) as error:
         yield f"<p class='dim'>深度搜尋失敗：{esc(error)}</p>"
+    hidden = "".join(f"#tier-{t}{{display:none}}" for t, n in totals.items() if not n)
+    summary = "、".join(f"{names[t].split('（')[0]} {n} 筆" for t, n in totals.items())
     yield (
-        f"</div><style>#deep-busy{{display:none}}</style><p class='stat'>深度搜尋完成：{len(months)} 個月份、"
-        f"{total} 筆不重複的命中，{time.perf_counter() - started:.1f} 秒（{engine}）</p>"
+        f"</div><style>#deep-busy{{display:none}}{hidden}</style><p class='stat'>深度搜尋完成：{len(months)} 個月份，"
+        f"{summary}，{time.perf_counter() - started:.2f} 秒（{engine}）</p>"
     )
 
 
@@ -550,7 +566,9 @@ class Handler(BaseHTTPRequestHandler):
     def deep_parts(proj, query, month, sort):
         if notes_index.ready():
             yield "<h3>精簡筆記（索引）</h3>" + index_search(proj, query, month, sort)
-        yield from deep_stream(proj, query, month)
+            yield from deep_stream(proj, query, month, skip=INDEXED_KINDS)
+        else:
+            yield from deep_stream(proj, query, month)
 
     def log_message(self, *_):
         pass
