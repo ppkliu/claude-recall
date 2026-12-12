@@ -74,6 +74,7 @@ python3 -m unittest discover -s tests
 | `CHAT_SRC` | `~/.claude/projects` | Source logs (when run without Docker) |
 | `CHAT_OUT` | `~/claude-recall-data` | Output directory (when run without Docker) |
 | `DEEP_WORKERS` | `3` | Months scanned at the same time by deep search |
+| `DEEP_CONCURRENT` | `2` | Deep searches allowed at the same time; the rest wait in a queue |
 | `RECALL_CORE` | `bin/recall-core` | Path to the Rust core; set `RECALL_NO_CORE=1` to use the Python scanner |
 
 ## Data layout

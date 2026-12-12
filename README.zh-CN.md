@@ -83,6 +83,7 @@ python3 -m unittest discover -s tests
 | `CHAT_SRC` | `~/.claude/projects` | 来源记录（不用 Docker 时） |
 | `CHAT_OUT` | `~/claude-recall-data` | 输出目录（不用 Docker 时） |
 | `DEEP_WORKERS` | `3` | 深度搜索同时扫描的月份数 |
+| `DEEP_CONCURRENT` | `2` | 同时进行的深度搜索上限，其余排队 |
 | `RECALL_CORE` | `bin/recall-core` | Rust 核心的位置；设 `RECALL_NO_CORE=1` 改用 Python |
 
 ## 数据结构
