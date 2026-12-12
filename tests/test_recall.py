@@ -19,6 +19,7 @@ CORE = Path(os.environ.get("RECALL_CORE", ROOT / "core" / "target" / "release" /
 WORK = Path(tempfile.mkdtemp(prefix="recall-test-"))
 os.environ["CHAT_SRC"] = str(WORK / "src")
 os.environ["CHAT_OUT"] = str(WORK / "data")
+os.environ.setdefault("RECALL_CORE", str(CORE))
 sys.path.insert(0, str(ROOT))
 
 import export_chats  # noqa: E402
@@ -66,6 +67,7 @@ class RecallTest(unittest.TestCase):
             record("assistant", "2026-10-05T04:01:00Z", [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ragflow-cli status"}}]),
             record("user", "2026-10-05T04:01:05Z", [{"type": "tool_result", "tool_use_id": "t1", "content": "ERROR: ragflow-secret-output 100%"}]),
             record("assistant", "2026-10-05T04:02:00Z", [{"type": "text", "text": "完成，RAGFlow 已啟動"}]),
+            record("assistant", "2026-10-05T04:03:00Z", [{"type": "text", "text": '日誌出現 "fatal-x" 於 C:\\Users\\demo'}]),
         ]
         old_time = time.mktime((2026, 10, 5, 12, 0, 0, 0, 0, -1))
         cls.old_path = write_session(OLD, cls.old_rows, old_time)
@@ -142,7 +144,6 @@ class RecallTest(unittest.TestCase):
         CORE.is_file() and not os.environ.get("RECALL_NO_CORE"), "recall-core 未建置（cd core && cargo build --release）"
     )
     def test_8_rust_core_matches_python(self):
-        os.environ["RECALL_CORE"] = str(CORE)
         months = raw_store.available_months()
 
         def both():
@@ -201,6 +202,36 @@ class RecallTest(unittest.TestCase):
         self.assertIn("</mark>-secret-output", body)  # 只有原始備份裡才有的工具輸出
         self.assertIn("深度搜尋完成", body)
         self.assertTrue(body.rstrip().endswith("</html>"))
+
+    def test_10_deep_search_matches_json_escaped_text(self):
+        # 原始紀錄裡 `"` 存成 `\\"`、`\\` 存成 `\\\\`：查詢要先跳脫再比對原始位元組
+        engines = ["python"] + (["rust"] if CORE.is_file() and not os.environ.get("RECALL_NO_CORE") else [])
+        for engine in engines:
+            for query in ('"fatal-x"', "c:\\users\\demo", '"FATAL-X" 於 c:'):
+                with self.subTest(engine=engine, query=query):
+                    result = dict(raw_store.deep_search_months([OLD_MONTH], query, workers=1, engine=engine))
+                    self.assertEqual(result[OLD_MONTH]["unique"], 1)
+                    self.assertEqual(result[OLD_MONTH]["hits"][0]["line"], 8)
+
+    def test_11_deep_search_queues_when_slots_are_busy(self):
+        original = server.DEEP_SLOTS
+        server.DEEP_SLOTS = threading.BoundedSemaphore(1)
+        try:
+            server.DEEP_SLOTS.acquire()  # 模擬已有一個深度搜尋在進行
+            parts = server.deep_stream("", "ragflow", OLD_MONTH)
+            self.assertIn("排隊中", next(parts))
+            threading.Timer(0.2, server.DEEP_SLOTS.release).start()
+            body = "".join(parts)
+            self.assertIn("深度搜尋完成", body)
+            self.assertTrue(server.DEEP_SLOTS.acquire(blocking=False))  # 完成後有歸還
+            server.DEEP_SLOTS.release()
+            # 中途離開頁面（關閉產生器）也要歸還
+            parts = server.deep_stream("", "ragflow", OLD_MONTH)
+            next(parts)
+            parts.close()
+            self.assertTrue(server.DEEP_SLOTS.acquire(blocking=False))
+        finally:
+            server.DEEP_SLOTS = original
 
 
 if __name__ == "__main__":
