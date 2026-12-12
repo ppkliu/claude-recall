@@ -17,3 +17,6 @@ __pycache__/
 *.tar.xz
 core/target/
 .pytest_cache/
+
+# 移除的檔案移到這裡，不進版控
+bak/
