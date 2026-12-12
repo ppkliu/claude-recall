@@ -4,6 +4,7 @@
     python3 -m unittest discover -s tests
 """
 
+import fcntl
 import json
 import os
 import sys
@@ -31,19 +32,30 @@ PROJ = "-home-u-demo"
 OLD = "aaaaaaaa-0000-0000-0000-000000000001"
 NEW = "bbbbbbbb-0000-0000-0000-000000000002"
 OLD_MONTH = "2026-10"
+SUB = f"{PROJ}/{OLD}/subagents/agent-a1.jsonl"
+HAS_CORE = CORE.is_file() and not os.environ.get("RECALL_NO_CORE")
+needs_core = unittest.skipUnless(HAS_CORE, "recall-core 未建置（cd core && cargo build --release）")
 
 
 def record(kind, stamp, content, **extra):
     return {"type": kind, "timestamp": stamp, "message": {"content": content}, **extra}
 
 
-def write_session(sid, rows, mtime=None):
-    path = WORK / "src" / PROJ / f"{sid}.jsonl"
+def write_session(sid, rows, mtime=None, rel=None):
+    path = WORK / "src" / (rel or f"{PROJ}/{sid}.jsonl")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
     if mtime:
         os.utime(path, (mtime, mtime))
     return path
+
+
+def collect(months, query, **options):
+    """深度搜尋的事件依 (段, 月份) 收集起來，並檢查輸出順序：Rust 依段、Python 依月份，各段的三個事件都在。"""
+    events = list(raw_store.deep_events(months, query, **options))
+    got = {(e["tier"], e["month"]): e for e in events}
+    assert len(got) == len(events) == 3 * len(months), events
+    return got
 
 
 def run_export(*flags):
@@ -68,10 +80,17 @@ class RecallTest(unittest.TestCase):
             record("user", "2026-10-05T04:01:05Z", [{"type": "tool_result", "tool_use_id": "t1", "content": "ERROR: ragflow-secret-output 100%"}]),
             record("assistant", "2026-10-05T04:02:00Z", [{"type": "text", "text": "完成，RAGFlow 已啟動"}]),
             record("assistant", "2026-10-05T04:03:00Z", [{"type": "text", "text": '日誌出現 "fatal-x" 於 C:\\Users\\demo'}]),
+            record("user", "2026-10-05T04:04:00Z", "前情摘要 zebra-sum", isCompactSummary=True),
+            record("assistant", "2026-10-05T04:05:00Z", [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "sleep 1", "timeout": 120000}}]),
         ]
         old_time = time.mktime((2026, 10, 5, 12, 0, 0, 0, 0, -1))
         cls.old_path = write_session(OLD, cls.old_rows, old_time)
-        write_session(NEW, [record("user", now, "壓縮 測試 kb_outbox")])
+        write_session(NEW, [record("user", now, "鏡像 測試 kb_outbox")])
+        sub_rows = [
+            record("user", "2026-10-05T04:01:10Z", "子代理任務 zebra-sub"),
+            record("assistant", "2026-10-05T04:01:20Z", [{"type": "text", "text": "zebra-sub 查完了"}]),
+        ]
+        write_session(None, sub_rows, old_time, rel=SUB)
         run_export("--raw")
 
     def test_1_export_writes_line_markers(self):
@@ -87,10 +106,10 @@ class RecallTest(unittest.TestCase):
         hits = notes_index.search("ragflow")
         self.assertEqual([s["file"].split("_", 1)[1] for s in hits["sessions"]], [f"{OLD}.md"])
         self.assertEqual(notes_index.search("ragflow", month="2026-01")["hits"], 0)
-        self.assertEqual(notes_index.search("壓縮")["total_sessions"], 1)  # 兩個字：不走索引但結果正確
+        self.assertEqual(notes_index.search("鏡像")["total_sessions"], 1)  # 兩個字：不走索引但結果正確
         # 舊版 SQLite 的 trigram 對兩個中文字的 LIKE 會回 0 筆，所以短查詢必須改用 instr
-        self.assertTrue(notes_index.match_clause("壓縮")[0].startswith("instr"))
-        self.assertEqual(notes_index.search("壓縮", sort="rank")["hits"], 1)
+        self.assertTrue(notes_index.match_clause("鏡像")[0].startswith("instr"))
+        self.assertEqual(notes_index.search("鏡像", sort="rank")["hits"], 1)
         self.assertEqual(notes_index.search("kb_outbox")["total_sessions"], 1)  # 底線要跳脫
         self.assertEqual(notes_index.search("kb%outbox")["total_sessions"], 0)
         self.assertGreater(notes_index.search("ragflow", sort="rank")["sessions"][0]["score"], 0)
@@ -119,15 +138,16 @@ class RecallTest(unittest.TestCase):
         self.assertIn("skipped", raw_store.pack(OLD_MONTH))  # 已封存月份的續用對話留在本月 .gz
 
     def test_5_deep_search_skips_noise(self):
-        result = raw_store.deep_search(OLD_MONTH, "ragflow")
-        kinds = {h["kind"] for h in result["hits"]}
-        self.assertIn("輸出", kinds)
-        self.assertIn("⚙ Bash", kinds)
-        text = " ".join(h["snippet"] for h in result["hits"])
+        found = raw_store.deep_search(OLD_MONTH, "ragflow")
+        tiers = {(c["tier"], c["kind"]) for c in found["cands"]}
+        self.assertIn(("C", "輸出"), tiers)
+        self.assertIn(("B", "⚙ Bash"), tiers)
+        self.assertIn(("A", "AI"), tiers)
+        text = " ".join(c["snippet"] for c in found["cands"])
         self.assertIn("ragflow-secret-output", text)
         self.assertNotIn("注入說明", text)
         self.assertNotIn("系統提醒", text)
-        self.assertGreater(result["raw_lines"], result["unique"] - 1)
+        self.assertGreaterEqual(found["raw_lines"], 4)
 
     def test_6_read_window_from_archive(self):
         window = raw_store.read_window(f"{PROJ}/{OLD}.jsonl", 6, before=1, after=1, prefer_backup=True)
@@ -140,29 +160,34 @@ class RecallTest(unittest.TestCase):
         self.assertTrue(server.raw_rel_ok(f"{PROJ}/{OLD}.jsonl"))
         self.assertIsNone(server.safe_file("../../etc/passwd"))
 
-    @unittest.skipUnless(
-        CORE.is_file() and not os.environ.get("RECALL_NO_CORE"), "recall-core 未建置（cd core && cargo build --release）"
-    )
+    @needs_core
     def test_8_rust_core_matches_python(self):
         months = raw_store.available_months()
+        same_keys = ("hits", "unique", "sessions", "truncated")
 
-        def both():
-            got = {}
+        def run():
             # Python 用 1 個 worker 留在本行程，下面替換的 locate 才有效；Rust 的檔案清單由本行程交給它
-            for engine, workers in (("python", 1), ("rust", 2)):
-                got[engine] = dict(raw_store.deep_search_months(months, "ragflow", workers=workers, engine=engine))
-            return got
+            return {
+                "python": collect(months, "ragflow", workers=1, engine="python"),
+                "raw": collect(months, "ragflow", workers=2, engine="rust", store=False),
+                "store": collect(months, "ragflow", workers=2, engine="rust"),
+            }
 
         def same(got):
-            for month in months:
-                py, rs = got["python"][month], got["rust"][month]
-                self.assertEqual(rs["engine"], "rust")
-                for key in ("hits", "unique", "raw_lines", "sessions", "scanned_mb", "truncated"):
-                    self.assertEqual(py[key], rs[key], f"{month} {key}")
+            for key, py in got["python"].items():
+                raw, store = got["raw"][key], got["store"][key]
+                self.assertEqual((raw["engine"], store["engine"]), ("rust", "rust"))
+                for name in same_keys:
+                    self.assertEqual(py[name], raw[name], f"{key} {name}")
+                    self.assertEqual(py[name], store[name], f"{key} {name} (文字庫)")
+                for name in ("raw_lines", "scanned_mb"):  # 讀原始紀錄時連掃描統計都相同
+                    self.assertEqual(py[name], raw[name], f"{key} {name}")
+            return got
 
-        plain = both()
-        same(plain)
-        self.assertTrue(plain["rust"][OLD_MONTH]["hits"])
+        plain = same(run())
+        self.assertTrue(plain["store"][("C", OLD_MONTH)]["hits"])
+        self.assertGreater(plain["store"][("A", OLD_MONTH)]["store_sessions"], 0)
+        self.assertEqual(plain["raw"][("A", OLD_MONTH)]["store_sessions"], 0)
         # 強制從封存檔讀，驗證 tar.xz 的成員與行號
         original = raw_store.locate
 
@@ -175,14 +200,14 @@ class RecallTest(unittest.TestCase):
 
         raw_store.locate = archive_first
         try:
-            archived = both()
+            archived = same(run())
         finally:
             raw_store.locate = original
-        same(archived)
-        self.assertEqual(
-            {h["line"] for h in archived["rust"][OLD_MONTH]["hits"]},
-            {h["line"] for h in plain["rust"][OLD_MONTH]["hits"]},
-        )
+        for tier in raw_store.TIERS:
+            self.assertEqual(
+                {h["line"] for h in archived["raw"][(tier, OLD_MONTH)]["hits"]},
+                {h["line"] for h in plain["raw"][(tier, OLD_MONTH)]["hits"]},
+            )
 
     def test_9_deep_search_streams_index_first(self):
         httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
@@ -198,20 +223,25 @@ class RecallTest(unittest.TestCase):
             httpd.server_close()
         index_at, deep_at = body.index("<h3>精簡筆記（索引）"), body.index("<h3>深度搜尋")
         self.assertLess(index_at, deep_at)
-        self.assertIn(f"<section style=\"order:{raw_store.available_months().index(OLD_MONTH)}\">", body)
+        month_idx = raw_store.available_months().index(OLD_MONTH)
+        for tier in ("B", "C"):  # 工具呼叫、工具輸出各自排在自己段的標題之後
+            order = raw_store.TIERS.index(tier) * 1000 + 1 + month_idx
+            self.assertIn(f'<h3 id="tier-{tier}" style="order:{order - 1 - month_idx}">', body)
+            self.assertIn(f'<section style="order:{order}">', body)
+        self.assertIn("#tier-A{display:none}", body)  # 提問與回答已在索引列出，A 段沒有其他命中
         self.assertIn("</mark>-secret-output", body)  # 只有原始備份裡才有的工具輸出
         self.assertIn("深度搜尋完成", body)
         self.assertTrue(body.rstrip().endswith("</html>"))
 
     def test_10_deep_search_matches_json_escaped_text(self):
         # 原始紀錄裡 `"` 存成 `\\"`、`\\` 存成 `\\\\`：查詢要先跳脫再比對原始位元組
-        engines = ["python"] + (["rust"] if CORE.is_file() and not os.environ.get("RECALL_NO_CORE") else [])
+        engines = ["python"] + (["rust"] if HAS_CORE else [])
         for engine in engines:
             for query in ('"fatal-x"', "c:\\users\\demo", '"FATAL-X" 於 c:'):
                 with self.subTest(engine=engine, query=query):
-                    result = dict(raw_store.deep_search_months([OLD_MONTH], query, workers=1, engine=engine))
-                    self.assertEqual(result[OLD_MONTH]["unique"], 1)
-                    self.assertEqual(result[OLD_MONTH]["hits"][0]["line"], 8)
+                    got = collect([OLD_MONTH], query, workers=1, engine=engine)
+                    self.assertEqual(sum(e["unique"] for e in got.values()), 1)
+                    self.assertEqual(got[("A", OLD_MONTH)]["hits"][0]["line"], 8)
 
     def test_11_deep_search_queues_when_slots_are_busy(self):
         original = server.DEEP_SLOTS
@@ -232,6 +262,57 @@ class RecallTest(unittest.TestCase):
             self.assertTrue(server.DEEP_SLOTS.acquire(blocking=False))
         finally:
             server.DEEP_SLOTS = original
+
+    def test_12_tiers_kinds_and_newest_first(self):
+        engines = ["python"] + (["rust"] if HAS_CORE else [])
+        for engine in engines:
+            with self.subTest(engine=engine):
+                got = collect([OLD_MONTH], "zebra-sub", workers=1, engine=engine)  # 子代理的提問與回答都算 C
+                self.assertEqual([got[(t, OLD_MONTH)]["unique"] for t in raw_store.TIERS], [0, 0, 2])
+                self.assertEqual({h["rel"] for h in got[("C", OLD_MONTH)]["hits"]}, {SUB})
+                got = collect([OLD_MONTH], "zebra-sum", workers=1, engine=engine)
+                self.assertEqual([h["kind"] for h in got[("A", OLD_MONTH)]["hits"]], ["摘要"])
+                # 工具呼叫只比對參數值：參數名稱 timeout、command 不算命中，值 120000 算
+                for query, count in (("timeout", 0), ("command", 0), ("120000", 1), ("sleep 1", 1)):
+                    got = collect([OLD_MONTH], query, workers=1, engine=engine)
+                    self.assertEqual(got[("B", OLD_MONTH)]["unique"], count, query)
+                # 同一段裡由新到舊；skip 掉的種類不列出但仍佔去重
+                got = collect([OLD_MONTH], "ragflow", workers=1, engine=engine)
+                self.assertEqual([h["line"] for h in got[("A", OLD_MONTH)]["hits"]], [7, 2])
+                got = collect([OLD_MONTH], "ragflow", workers=1, engine=engine, skip=("AI", "我"))
+                self.assertEqual(got[("A", OLD_MONTH)]["unique"], 0)
+                self.assertEqual(got[("C", OLD_MONTH)]["unique"], 1)
+
+    @needs_core
+    def test_13_text_store_fresh_and_window_matches_raw(self):
+        self.assertEqual(raw_store.sync_text()["built"], 0)  # 匯出時已建好
+        with open(raw_store.TEXT / ".lock", "w") as lock:  # 另一個建立正在進行時略過
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("skipped", raw_store.sync_text())
+        for rel in raw_store.all_sessions():
+            self.assertTrue(raw_store.text_fresh(rel), rel)
+        rel = f"{PROJ}/{OLD}.jsonl"
+        for line in (1, 6, 9, 11):
+            store = raw_store.read_window(rel, line, before=3, after=3)
+            raw = raw_store.read_window(rel, line, before=3, after=3, prefer_backup=True)
+            self.assertEqual(store["source"], "文字庫")
+            for key in ("start", "end", "more", "skipped", "entries"):
+                self.assertEqual(store[key], raw[key], f"L{line} {key}")
+        # 原始紀錄變動後文字庫過期，下次匯出重建
+        new_rel = f"{PROJ}/{NEW}.jsonl"
+        new_path = WORK / "src" / new_rel
+        with new_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record("assistant", "2026-12-02T00:00:00Z", [{"type": "text", "text": "新回答"}]), ensure_ascii=False) + "\n")
+        self.assertIsNone(raw_store.text_fresh(new_rel))
+        self.assertNotEqual(raw_store.read_window(new_rel, 1)["source"], "文字庫")
+        result = raw_store.sync_text()
+        self.assertEqual((result["built"], result["failed"]), (1, []))
+        self.assertEqual(raw_store.read_window(new_rel, 1)["source"], "文字庫")
+        # 壞掉的文字庫當作沒有，回到原始紀錄
+        store = raw_store.text_path(new_rel)
+        store.write_bytes(store.read_bytes()[:-3])
+        self.assertIsNone(raw_store.text_fresh(new_rel))
+        self.assertEqual(raw_store.sync_text()["built"], 1)
 
 
 if __name__ == "__main__":
