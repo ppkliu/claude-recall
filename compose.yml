@@ -23,4 +23,6 @@ services:
       - ${CODEX_DIR:-/dev/null}:/codex/sessions:ro
       - ${CODEX_TITLES:-/dev/null}:/codex/session_index.jsonl:ro
       - ${CHAT_DATA:-${HOME}/claude-recall-data}:/archive
+      # 選用：把備份再複製一份到另一顆硬碟（目錄要先自己建立）
+      - ${MIRROR_DIR:-/dev/null}:/mirror
     mem_limit: 192m   # 每月 xz 打包時峰值約 113MB

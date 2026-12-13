@@ -26,6 +26,7 @@ from time import localtime, strftime
 from urllib.parse import parse_qs, quote, urlparse
 
 import codex
+import mirror
 import notes_index
 import raw_store
 from notes_index import PASTE, parse
@@ -47,6 +48,7 @@ DEEP_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get("DEEP_CONCURRE
 DEEP_WAIT = 120  # 秒；排隊超過就放棄
 PAGE = 100  # 深度搜尋每段、每個月份一次列出的筆數
 STALE_HOURS = {"md": 3, "raw": 48}  # 排程每小時、每天各一次；超過就在頁首提示
+MIRROR_STALE_HOURS = 48
 _meta = {}
 _view = threading.local()  # 每個請求一個執行緒：這次請求要不要遮蔽金鑰
 
@@ -193,6 +195,17 @@ def warnings(state, now=None):
             continue
         if hours > STALE_HOURS[key]:
             out.append(f"{name}已 {hours:.0f} 小時沒有更新")
+    if mirror.enabled() and (second := state.get("mirror")):
+        if problem := second.get("error"):
+            out.append(f"第二份備份失敗：{problem}")
+        elif failed := second.get("failed"):
+            out.append(f"第二份備份有 {len(failed)} 個檔案失敗（詳見 export.log）")
+        elif (done := second.get("time")) and (
+            (now - datetime.fromisoformat(done)).total_seconds() > MIRROR_STALE_HOURS * 3600
+        ):
+            out.append(f"第二份備份超過 {MIRROR_STALE_HOURS} 小時沒有更新")
+        if bad := second.get("bad"):
+            out.append(f"第二份備份驗證有 {len(bad)} 項不一致")
     if failed := (state.get("pack") or {}).get("failed"):
         out.append(f"封存失敗：{'、'.join(sorted(failed))}（詳見 export.log）")
     if bad := (state.get("verify") or {}).get("bad"):
@@ -226,9 +239,10 @@ def page(title, body, nav="", query="", proj="", order_button=False, month="", s
     scope = f"「{esc(project_name(proj))}」內" if proj else "全部"
     order = '<button id="ord" onclick="flip(\'rev\',\'order\',\'desc\',\'asc\')"></button>' if order_button else ""
     state = sync_state()
+    second = (state.get("mirror") or {}).get("time") if mirror.enabled() else None
     synced = " · ".join(
         f"{name} {value[5:16].replace('T', ' ')}"
-        for name, value in (("精簡檔同步", state.get("md")), ("備份", state.get("raw")))
+        for name, value in (("精簡檔同步", state.get("md")), ("備份", state.get("raw")), ("第二份", second))
         if value
     )
     alerts = "".join(f'<b class="warn">⚠ {esc(text)}</b>' for text in warnings(state))

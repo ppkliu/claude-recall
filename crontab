@@ -6,3 +6,6 @@
 30 4 1-7 * * CHAT_SRC=/src CHAT_OUT=/archive /usr/local/bin/python3 /app/raw_store.py pack >> /archive/export.log 2>&1
 # 每月 15 日 04:30 重新驗證所有封存檔的 SHA-256；有問題時網頁頂端會提示
 30 4 15 * * CHAT_SRC=/src CHAT_OUT=/archive /usr/local/bin/python3 /app/raw_store.py verify >> /archive/export.log 2>&1
+# 選用：05:00、13:00、21:00 把備份複製到另一顆硬碟（只複製有變動的檔案；沒有設定目的地時不做事），每月 15 日驗證
+0 5,13,21 * * * CHAT_SRC=/src CHAT_OUT=/archive /usr/local/bin/python3 /app/mirror.py >> /archive/export.log 2>&1
+45 5 15 * * CHAT_SRC=/src CHAT_OUT=/archive /usr/local/bin/python3 /app/mirror.py verify >> /archive/export.log 2>&1
