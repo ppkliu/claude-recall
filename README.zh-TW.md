@@ -2,9 +2,9 @@
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md)
 
-**輕量的 Claude Code 對話本機備份與網頁閱讀器（Codex 支援規劃中）。**
+**輕量的 Claude Code 與 Codex CLI 對話本機備份與網頁閱讀器。**
 
-不用資料庫、不上雲、不怕紀錄過期。`claude-recall` 把 Claude Code 的對話紀錄整理成純文字筆記，讓您在自己的電腦上用瀏覽器閱讀、搜尋和複製。
+不用資料庫、不上雲、不怕紀錄過期。`claude-recall` 把 Claude Code 與 Codex CLI 的對話紀錄整理成純文字筆記，讓您在自己的電腦上用瀏覽器閱讀、搜尋和複製。
 
 ---
 
@@ -52,6 +52,19 @@ docker compose up -d --build
 
 打開 <http://localhost:8787>。
 
+### Codex CLI 對話（選用）
+
+在 `compose.yml` 旁邊建立 `.env`，再執行一次 `docker compose up -d`：
+
+```bash
+CODEX_DIR=/home/you/.codex/sessions
+CODEX_TITLES=/home/you/.codex/session_index.jsonl
+```
+
+只會唯讀掛載這兩個路徑；`~/.codex` 的其他內容含登入資料，不會進到容器。Codex 的對話依工作目錄歸到同一個專案，並加上 `Codex` 標籤。腳本執行的 `codex exec` 與自動權限審查不是對話，而且可能很大，預設不收；設 `CODEX_ALL=1` 可以收錄。
+
+### 資料目錄
+
 第一次啟動前請先自己建立資料目錄。目錄不存在時，Docker 會用 root 建立，容器就無法寫入。
 
 ## 不用 Docker
@@ -83,6 +96,9 @@ python3 -m unittest discover -s tests
 | `TZ` | `Asia/Taipei` | 時間顯示與排程使用的時區 |
 | `UID` / `GID` | `1000` | 容器寫出檔案的擁有者 |
 | `CHAT_SRC` | `~/.claude/projects` | 來源紀錄（不用 Docker 時） |
+| `CODEX_DIR`／`CODEX_TITLES` | 未設定 | 主機上 Codex CLI 的對話目錄與標題清單（Compose） |
+| `CODEX_ALL` | 未設定 | 設 `1` 時也收錄 `codex exec` 與權限審查 |
+| `CODEX_SRC` | `~/.codex/sessions` | Codex CLI 的對話（不用 Docker 時；目錄存在就自動收錄） |
 | `CHAT_OUT` | `~/claude-recall-data` | 輸出目錄（不用 Docker 時） |
 | `DEEP_WORKERS` | `3` | 深度搜尋同時掃描的月份數 |
 | `DEEP_CONCURRENT` | `2` | 同時進行的深度搜尋上限，其餘排隊 |
@@ -97,6 +113,7 @@ python3 -m unittest discover -s tests
   md/<專案>/<日期>_<session>.md       精簡筆記
   raw/<專案>/<session>.jsonl.gz       原始備份（本月）
   raw/archive/<YYYY-MM>.tar.xz       原始備份（已結束的月份）
+  raw/archive/<YYYY-MM>-codex.tar.xz Codex CLI 對話的封存檔
   raw/archive/manifest.json          哪段對話在哪個封存檔，含 SHA-256
   search.db                          搜尋索引（可從 md/ 重建）
   text/<專案>/<session>.jsonl.rtx    搜尋文字庫（可從 raw/ 重建）
@@ -138,7 +155,7 @@ Claude Code 刪掉原始對話後，筆記和備份仍會保留。
 ## 路線圖
 
 - [x] Claude Code 對話備份、精簡與本機網頁閱讀
-- [ ] 支援 OpenAI Codex CLI 對話
+- [x] 支援 OpenAI Codex CLI 對話
 - [x] 每月 `.tar.xz` 封存、SQLite 搜尋索引、原始備份深度搜尋、點選才解壓的原始內容頁
 - [x] 深度搜尋涵蓋全部月份：平行、由近到遠、邊找邊顯示，Rust 核心
 - [x] 搜尋文字庫、深度搜尋結果分段顯示、新的在前

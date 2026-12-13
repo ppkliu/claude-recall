@@ -2,9 +2,9 @@
 
 **English** | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md)
 
-**A lightweight, local web reader and archiver for Claude Code sessions (Codex support planned).**
+**A lightweight, local web reader and archiver for Claude Code and Codex CLI sessions.**
 
-Keep your AI coding conversations without a database, cloud sync, or expiring history. `claude-recall` distills Claude Code session logs into plain-text notes that you can browse, search, and copy in your browser, on your own machine.
+Keep your AI coding conversations without a database, cloud sync, or expiring history. `claude-recall` distills Claude Code and Codex CLI session logs into plain-text notes that you can browse, search, and copy in your browser, on your own machine.
 
 ---
 
@@ -43,6 +43,19 @@ docker compose up -d --build
 
 Open <http://localhost:8787>.
 
+### Codex CLI sessions (optional)
+
+Create a `.env` file next to `compose.yml`, then run `docker compose up -d` again:
+
+```bash
+CODEX_DIR=/home/you/.codex/sessions
+CODEX_TITLES=/home/you/.codex/session_index.jsonl
+```
+
+Only these two paths are mounted, read-only. The rest of `~/.codex` holds login data and stays outside the container. Codex sessions join the project of their working directory and carry a `Codex` tag. Scripted `codex exec` runs and automatic approval reviews are skipped by default, because they are not conversations and can be large; `CODEX_ALL=1` includes them.
+
+### Data directory
+
 Create the data directory yourself before the first start. If it is missing, Docker creates it as root, and the container cannot write to it.
 
 ## Without Docker
@@ -74,6 +87,9 @@ python3 -m unittest discover -s tests
 | `TZ` | `Asia/Taipei` | Time zone for timestamps and the schedule |
 | `UID` / `GID` | `1000` | Owner of the files the container writes |
 | `CHAT_SRC` | `~/.claude/projects` | Source logs (when run without Docker) |
+| `CODEX_DIR` / `CODEX_TITLES` | not set | Codex CLI session directory and title list on the host (Compose) |
+| `CODEX_ALL` | not set | `1` also includes `codex exec` runs and approval reviews |
+| `CODEX_SRC` | `~/.codex/sessions` | Codex CLI sessions (when run without Docker; used automatically if present) |
 | `CHAT_OUT` | `~/claude-recall-data` | Output directory (when run without Docker) |
 | `DEEP_WORKERS` | `3` | Months scanned at the same time by deep search |
 | `DEEP_CONCURRENT` | `2` | Deep searches allowed at the same time; the rest wait in a queue |
@@ -88,6 +104,7 @@ python3 -m unittest discover -s tests
   md/<project>/<date>_<session>.md       distilled notes
   raw/<project>/<session>.jsonl.gz       raw backup, current month
   raw/archive/<YYYY-MM>.tar.xz           raw backup, finished months
+  raw/archive/<YYYY-MM>-codex.tar.xz     the same for Codex CLI sessions
   raw/archive/manifest.json              which session is in which archive, with SHA-256
   search.db                              search index (rebuildable from md/)
   text/<project>/<session>.jsonl.rtx     search text store (rebuildable from raw/)
@@ -129,7 +146,7 @@ Conversations can contain pasted keys and passwords.
 ## Roadmap
 
 - [x] Claude Code session backup, distillation, and local web reader
-- [ ] OpenAI Codex CLI session support
+- [x] OpenAI Codex CLI session support
 - [x] Monthly `.tar.xz` archives, SQLite search index, deep search in raw backups, raw view on demand
 - [x] Deep search across all months: parallel, newest first, streamed to the page, Rust core
 - [x] Search text store and results in sections, newest first
