@@ -25,6 +25,7 @@ from pathlib import Path
 from time import localtime, strftime
 from urllib.parse import parse_qs, quote, urlparse
 
+import codex
 import notes_index
 import raw_store
 from notes_index import PASTE, parse
@@ -36,6 +37,7 @@ SRC = Path(os.environ.get("CHAT_SRC", Path.home() / ".claude" / "projects"))
 # 容器內路徑和主機路徑不同，畫面上顯示主機路徑，使用者才能直接拿去用
 HOST_SRC = os.environ.get("HOST_SRC", str(SRC))
 HOST_DATA = os.environ.get("HOST_DATA", str(DATA))
+HOST_CODEX = os.environ.get("HOST_CODEX") or str(codex.SESSIONS)
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8787"))
 TOOL = "⚙ "
@@ -266,7 +268,7 @@ def listing(items, proj, limit):
         tag = "" if proj else f'<span class="p">{esc(project_name(item["proj"]))}</span>'
         out.append(
             f'<div class="row"><span class="dim">{stamp(item["mtime"], "%H:%M")}</span> '
-            f'<a href="/v?f={quote(item["rel"])}">{esc_text(item["title"])}</a>{tag}</div>'
+            f'{origin_tag(item["rel"])}<a href="/v?f={quote(item["rel"])}">{esc_text(item["title"])}</a>{tag}</div>'
         )
     if len(shown) > limit:
         more = f"/?n={limit * 3}" + (f"&p={quote(proj)}" if proj else "")
@@ -296,7 +298,7 @@ def index_search(proj, query, month, sort):
     for item in result["sessions"]:
         out.append(
             f'<div class="row"><span class="dim">{stamp(item["mtime"], "%Y.%m.%d")}</span> '
-            f'<a href="/v?f={quote(item["file"])}&q={quote(query)}">{esc_text(item["title"])}</a>'
+            f'{origin_tag(item["file"])}<a href="/v?f={quote(item["file"])}&q={quote(query)}">{esc_text(item["title"])}</a>'
             f'<span class="p">{esc(project_name(item["file"].split("/")[0]))} · {item["count"]} 則'
             + (f" · 分數 {item['score']:.2f}" if sort == "rank" else "")
             + "</span></div>"
@@ -307,6 +309,11 @@ def index_search(proj, query, month, sort):
     if result["total_sessions"] > len(result["sessions"]):
         out.append(f"<p class='dim'>只列出前 {len(result['sessions'])} 段對話。</p>")
     return "\n".join(out)
+
+
+def origin_tag(path):
+    """Codex 的對話加上標籤，和同一個專案的其他對話區分。"""
+    return '<span class="tag">Codex</span> ' if f"_{codex.PREFIX}" in path else ""
 
 
 def raw_rel(md_rel):
@@ -523,11 +530,14 @@ def search(items, proj, query):
 def paths_html(path):
     """原始 jsonl、精簡檔、gzip 備份三個位置與各自的修改時間。"""
     proj, rel = path.parent.name, raw_rel(path.relative_to(ROOT).as_posix())
-    source = SRC / rel
+    source = raw_store.source_path(rel) or SRC / rel
+    where = f"{HOST_SRC}/{rel}"
+    if codex.is_codex(rel):
+        where = f"{HOST_CODEX}/{source.relative_to(codex.SESSIONS).as_posix()}" if source.exists() else f"{HOST_CODEX}（{rel}）"
     src_time = source.stat().st_mtime if source.exists() else 0
     rows = []
     for label, inner, shown, missing in (
-        ("原始", source, f"{HOST_SRC}/{rel}", "已被清除（只剩備份）"),
+        ("原始", source, where, "已被清除（只剩備份）"),
         ("精簡", path, f"{HOST_DATA}/md/{proj}/{path.name}", ""),
         ("備份", DATA / "raw" / f"{rel}.gz", f"{HOST_DATA}/raw/{rel}.gz", "尚未備份（每天 03:30）"),
     ):

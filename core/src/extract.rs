@@ -9,6 +9,8 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::codex;
+
 const DEDUPE_CHARS: usize = 4000;
 const SNIPPET_WIDTH: usize = 80;
 
@@ -68,6 +70,13 @@ fn for_each_text(value: Option<&Value>, mut f: impl FnMut(&str)) {
 
 /// 一筆原始記錄 -> [(種類, 文字)]；系統附件、注入的說明文字不回傳。與 Python 的 texts_of 相同。
 pub fn texts_of(record: &Value, noise: &Regex) -> Vec<(String, String)> {
+    let normalized;
+    let record = if codex::is_codex(record) {
+        normalized = codex::normalize(record);
+        &normalized
+    } else {
+        record
+    };
     let mut out = Vec::new();
     let kind = record.get("type").and_then(Value::as_str).unwrap_or("");
     let extra = record.get("attachment");
@@ -194,8 +203,18 @@ pub fn dedupe_key(text: &str) -> u64 {
     hasher.finish()
 }
 
-/// 查詢在 JSON 裡的樣子：`"`、`\\`、換行等字元會被跳脫，要用跳脫後的字串比對原始位元組。
+/// 用來篩選原始 jsonl 的字串：查詢裡不含跳脫字元的最長一段（工具參數可能跳脫兩次），解析後再比對完整的查詢。
+/// 整個查詢都是這類字元時，用跳脫後的樣子。與 Python 的 raw_form 相同。
 pub fn raw_form(needle: &str) -> String {
+    let mut plain = "";
+    for part in needle.split(|c: char| c == '"' || c == '\\' || c.is_ascii_control()) {
+        if part.chars().count() > plain.chars().count() {
+            plain = part;
+        }
+    }
+    if !plain.is_empty() {
+        return plain.to_string();
+    }
     let quoted = serde_json::to_string(needle).unwrap_or_default();
     quoted[1..quoted.len() - 1].to_string()
 }
@@ -245,8 +264,9 @@ mod tests {
 
     #[test]
     fn escapes_query_like_json() {
-        assert_eq!(raw_form("\"error\""), "\\\"error\\\"");
-        assert_eq!(raw_form("c:\\users"), "c:\\\\users");
+        assert_eq!(raw_form("\"error\" x"), "error");
+        assert_eq!(raw_form("\""), "\\\"");
+        assert_eq!(raw_form("c:\\users"), "users");
         assert_eq!(raw_form("記憶體"), "記憶體");
     }
 

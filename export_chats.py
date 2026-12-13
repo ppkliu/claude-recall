@@ -6,7 +6,8 @@
   --rebuild  忽略時間戳，重新產生全部 Markdown 與搜尋索引
 每則訊息的標題列帶有原始檔行號（<!-- L123 -->），網頁據此連到原始內容。
 匯出後同步搜尋索引 search.db（SQLite 太舊時略過），並更新有變動的對話的搜尋文字庫 text/（需要 Rust 核心）。
-環境變數 CHAT_SRC / CHAT_OUT 可改來源與輸出位置（容器內使用）。
+來源有兩個：CHAT_SRC 與 Codex CLI 的紀錄（CODEX_SRC，見 codex.py；沒有就略過）。
+環境變數 CHAT_SRC / CHAT_OUT / CODEX_SRC 可改來源與輸出位置（容器內使用）。
 """
 
 import gzip
@@ -15,11 +16,13 @@ import os
 import shutil
 import sys
 from datetime import datetime
+from pathlib import Path
 
+import codex
 import notes_index
 import raw_store
 from raw_store import DATA as OUT
-from raw_store import NOISE, SRC, load_manifest
+from raw_store import NOISE, load_manifest
 
 LOG_LIMIT = 1 << 20  # export.log 超過 1MB 就輪替
 
@@ -59,6 +62,8 @@ def convert(path):
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if rec.get("type") in codex.TYPES:
+                rec = codex.normalize(rec)
             kind, stamp = rec.get("type"), rec.get("timestamp", "")
             if kind in ("ai-title", "custom-title"):
                 title = rec.get("customTitle") or rec.get("aiTitle") or title
@@ -84,12 +89,12 @@ def convert(path):
                     add("我" if kind == "user" else "AI", stamp, "_[圖片]_")
                 elif btype == "tool_use":
                     args = block.get("input") or {}
-                    if block.get("name") == "AskUserQuestion":
+                    if block.get("name") in ("AskUserQuestion", "request_user_input"):
                         asks.add(block.get("id"))
                     hint = next(
                         (str(args[k]) for k in
                          ("description", "file_path", "command", "pattern",
-                          "query", "url") if args.get(k)),
+                          "query", "url", "cmd", "input") if args.get(k)),
                         "",
                     )
                     hint = " ".join(hint.split())[:160]
@@ -100,6 +105,18 @@ def convert(path):
                     )
                     add("我（回答提問）", stamp, answer.strip())
     return first, title, parts
+
+
+def codex_title(path, parts):
+    """Codex 的紀錄裡沒有標題：子代理用代理名稱，主對話用 Codex 的標題清單，都沒有時用第一句提問。"""
+    found = codex.info(path)
+    name = f"子代理 {found['name']}".rstrip() if found["root"] else codex.title(found["id"])
+    if name:
+        return name
+    for head, body in zip(parts, parts[1:]):
+        if head.startswith("\n## 我  "):
+            return " ".join(body.split())[:60]
+    return ""
 
 
 def stale(source, target):
@@ -127,8 +144,8 @@ def main():
     rebuild = "--rebuild" in sys.argv
     written = 0
     archived = load_manifest()["members"]
-    for source in sorted(SRC.rglob("*.jsonl")):
-        rel = source.relative_to(SRC)
+    for name, source in sorted(raw_store.source_files().items()):
+        rel = Path(name)
         if raw:
             copy = OUT / "raw" / f"{rel}.gz"
             member = archived.get(rel.as_posix())
@@ -142,16 +159,18 @@ def main():
                 same_mtime(source, copy)
         sub = "-sub" if "subagents" in rel.parts else ""
         folder = OUT / "md" / rel.parts[0]
-        old = next(folder.glob(f"*_{source.stem}{sub}.md"), None)
+        old = next(folder.glob(f"*_{rel.stem}{sub}.md"), None)
         if old and not rebuild and not stale(source, old):
             continue
         first, title, parts = convert(source)
         if not parts:
             continue
+        if codex.is_codex(name):
+            title = codex_title(source, parts)
         when = local_time(first)[:10] or "unknown"
-        target = folder / f"{when}_{source.stem}{sub}.md"
+        target = folder / f"{when}_{rel.stem}{sub}.md"
         target.parent.mkdir(parents=True, exist_ok=True)
-        head = f"# {title or source.stem}\n\nsession: {source.stem}\n"
+        head = f"# {title or rel.stem}\n\nsession: {rel.stem}\n"
         target.write_text(head + "\n".join(parts) + "\n", encoding="utf-8")
         same_mtime(source, target)
         written += 1

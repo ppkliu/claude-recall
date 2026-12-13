@@ -7,6 +7,7 @@
 //! - `recall-core window`：原始內容頁。`{"path", "line", "before", "after"}`，從文字庫讀出附近的記錄。
 //! - `recall-core version`
 
+mod codex;
 mod extract;
 mod scan;
 mod search;

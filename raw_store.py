@@ -35,6 +35,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+import codex
+
 SRC = Path(os.environ.get("CHAT_SRC", Path.home() / ".claude" / "projects"))
 DATA = Path(os.environ.get("CHAT_OUT", Path.home() / "claude-recall-data"))
 RAW = DATA / "raw"
@@ -107,9 +109,23 @@ def hot_files():
             yield path.relative_to(RAW).as_posix().removesuffix(".gz"), path
 
 
+def source_files():
+    """目前還在的原始檔：rel -> 路徑（兩種來源合併）。"""
+    files = {p.relative_to(SRC).as_posix(): p for p in SRC.rglob("*.jsonl")} if SRC.exists() else {}
+    return {**files, **codex.sources()}
+
+
+def source_path(rel):
+    """rel 的原始檔；不存在時回傳 None。"""
+    if codex.is_codex(rel):
+        return codex.source_path(rel)
+    path = SRC / rel
+    return path if path.exists() else None
+
+
 def all_sessions():
     """所有已知的原始紀錄 rel 路徑（原始檔、.gz、封存）。"""
-    rels = {p.relative_to(SRC).as_posix() for p in SRC.rglob("*.jsonl")} if SRC.exists() else set()
+    rels = set(source_files())
     rels.update(rel for rel, _ in hot_files())
     rels.update(load_manifest()["members"])
     return sorted(rels)
@@ -117,8 +133,8 @@ def all_sessions():
 
 def locate(rel, manifest=None):
     """回傳 (種類, 主機上的位置說明)。種類：source / hot / archive / None。"""
-    if (SRC / rel).exists():
-        return "source", SRC / rel
+    if source := source_path(rel):
+        return "source", source
     if (RAW / f"{rel}.gz").exists():
         return "hot", RAW / f"{rel}.gz"
     member = (manifest or load_manifest())["members"].get(rel)
@@ -133,8 +149,8 @@ def open_raw(rel, prefer_backup=False):
     manifest = load_manifest()
     order = ["hot", "archive", "source"] if prefer_backup else ["source", "hot", "archive"]
     for kind in order:
-        if kind == "source" and (SRC / rel).exists():
-            with (SRC / rel).open("rb") as stream:
+        if kind == "source" and (source := source_path(rel)):
+            with source.open("rb") as stream:
                 yield stream, "原始檔"
             return
         if kind == "hot" and (RAW / f"{rel}.gz").exists():
@@ -163,14 +179,20 @@ def digest(stream):
     return sha.hexdigest(), size
 
 
+def archive_of(rel, months, path):
+    """這段對話屬於哪個封存檔。Codex 的另外打包成 <月份>-codex，才不會因為該月份已封存而無法加入。"""
+    month = month_of(rel, months, path)
+    return f"{month}-codex" if codex.is_codex(rel) else month
+
+
 def pack(month):
-    """把指定月份的 .gz 打包成 <month>.tar.xz；驗證全部一致後才移走 .gz。"""
+    """把指定月份（或 <月份>-codex）的 .gz 打包成 <month>.tar.xz；驗證全部一致後才移走 .gz。"""
     months = session_months()
     manifest = load_manifest()
     target = ARCHIVE / f"{month}.tar.xz"
     if target.exists():
         return {"month": month, "skipped": "已封存；之後續用的對話保留為 .gz"}
-    members = [(rel, path) for rel, path in hot_files() if month_of(rel, months, path) == month]
+    members = [(rel, path) for rel, path in hot_files() if archive_of(rel, months, path) == month]
     if not members:
         return {"month": month, "skipped": "沒有可打包的檔案"}
     started = time.perf_counter()
@@ -293,8 +315,8 @@ def clean_bak(delete=False):
 def due_months():
     months = session_months()
     current = time.strftime("%Y-%m")
-    found = {month_of(rel, months, path) for rel, path in hot_files()}
-    return sorted(m for m in found if m < current and not (ARCHIVE / f"{m}.tar.xz").exists())
+    found = {archive_of(rel, months, path) for rel, path in hot_files()}
+    return sorted(m for m in found if m[:7] < current and not (ARCHIVE / f"{m}.tar.xz").exists())
 
 
 # ---------- 原始紀錄轉成可讀文字 ----------
@@ -308,6 +330,8 @@ def blocks_of(content):
 
 def texts_of(record):
     """一筆原始記錄 -> [(種類, 文字)]；系統附件、注入的說明文字不回傳。"""
+    if record.get("type") in codex.TYPES:
+        record = codex.normalize(record)
     kind = record.get("type")
     extra = record.get("attachment") or {}
     if extra.get("type") == "queued_command" and (extra.get("origin") or {}).get("kind") == "human":
@@ -406,8 +430,12 @@ def snippet(text, needle, width=80):
 
 
 def raw_form(needle):
-    """查詢在原始 jsonl 裡的樣子：原始紀錄是 JSON，`"`、`\\`、換行等字元會被跳脫，
-    所以要用跳脫後的字串比對原始位元組，否則查 `"error"`、`C:\\Users` 會漏。"""
+    """用來篩選原始 jsonl 的字串。引號、反斜線、換行等字元在 JSON 裡會被跳脫，而且工具參數可能是
+    JSON 裡再包一層 JSON（跳脫兩次），所以只取查詢裡不含這些字元的最長一段；解析後再比對完整的查詢。
+    整個查詢都是這類字元時，用跳脫後的樣子（跳脫兩次的內容也包含它）。"""
+    plain = max(re.split(r'["\\\x00-\x1f\x7f]', needle), key=len)
+    if plain:
+        return plain.encode("utf-8")
     return json.dumps(needle, ensure_ascii=False)[1:-1].encode("utf-8")
 
 
@@ -458,7 +486,7 @@ def month_targets(proj=""):
         if not kind:
             continue
         member = manifest["members"].get(rel)
-        month = member["month"] if member and kind == "archive" else month_of(rel, months, path)
+        month = member["month"][:7] if member and kind == "archive" else month_of(rel, months, path)
         found.setdefault(month, []).append((rel, kind, path))
     return found
 
