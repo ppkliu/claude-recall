@@ -21,6 +21,8 @@ import raw_store
 from raw_store import DATA as OUT
 from raw_store import NOISE, SRC, load_manifest
 
+LOG_LIMIT = 1 << 20  # export.log 超過 1MB 就輪替
+
 
 def blocks(content):
     if isinstance(content, str):
@@ -110,7 +112,17 @@ def same_mtime(source, target):
     os.utime(target, (stamp, stamp))
 
 
+def rotate_log(limit=LOG_LIMIT):
+    """記錄檔太大時改名為 export.log.1（只留一份舊的）。正在執行的排程仍寫到改名後的檔案，下次才開新檔。"""
+    log = OUT / "export.log"
+    if log.exists() and log.stat().st_size > limit:
+        log.replace(OUT / "export.log.1")
+        return True
+    return False
+
+
 def main():
+    rotate_log()
     raw = "--raw" in sys.argv
     rebuild = "--rebuild" in sys.argv
     written = 0
@@ -156,13 +168,8 @@ def main():
         "\n".join(sorted(rows, reverse=True)) + "\n", encoding="utf-8"
     )
     # 記下同步時間，網頁顯示「精簡檔/備份最後同步」用
-    state_file = OUT / "state.json"
-    state = json.loads(state_file.read_text()) if state_file.exists() else {}
     now = datetime.now().astimezone().isoformat(timespec="seconds")
-    state["md"] = now
-    if raw:
-        state["raw"] = now
-    state_file.write_text(json.dumps(state, indent=1))
+    raw_store.update_state(md=now, **({"raw": now} if raw else {}))
     index = notes_index.sync(rebuild=rebuild) if notes_index.supported() else "SQLite 太舊，略過"
     try:  # 文字庫是衍生資料，失敗不影響匯出；下次匯出會再補
         text = raw_store.sync_text()

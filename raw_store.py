@@ -12,12 +12,15 @@
 
 用法: raw_store.py pack [YYYY-MM ...]   (不指定月份時，打包本月以前所有尚未封存的月份)
       raw_store.py text [--rebuild]     (建立或更新文字庫；--rebuild 全部重建)
+      raw_store.py verify [YYYY-MM ...] (重新驗證封存檔的 SHA-256，結果寫進 state.json；有問題時網頁頂端會提示)
+      raw_store.py clean-bak [--yes]    (列出 bak/raw/ 裡已有一致封存的 .gz；加 --yes 才刪除)
 """
 
 import fcntl
 import gzip
 import hashlib
 import json
+import lzma
 import multiprocessing
 import os
 import re
@@ -26,6 +29,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import zlib
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import datetime
@@ -215,6 +219,75 @@ def pack(month):
         "seconds": round(time.perf_counter() - started, 1),
         "verified": True,
     }
+
+
+def archive_digests(month):
+    """讀完整個封存檔，回傳每個成員的 (SHA-256, 大小)。"""
+    found = {}
+    with tarfile.open(ARCHIVE / f"{month}.tar.xz", "r:xz") as tar:
+        for info in tar:
+            if info.isfile():
+                found[info.name] = digest(tar.extractfile(info))
+    return found
+
+
+def verify(months=()):
+    """重新讀出封存檔，逐檔比對 manifest 的 SHA-256。"""
+    started = time.perf_counter()
+    members = load_manifest()["members"]
+    months = list(months) or sorted({m["month"] for m in members.values()})
+    checked, bad = 0, []
+    for month in months:
+        expected = {rel: (m["sha256"], m["size"]) for rel, m in members.items() if m["month"] == month}
+        if not expected:
+            bad.append(f"{month}：對照表裡沒有這個月份")
+            continue
+        try:
+            found = archive_digests(month)
+        except (OSError, EOFError, tarfile.TarError, lzma.LZMAError) as error:
+            bad.append(f"{month}.tar.xz：無法讀取（{error}）")
+            continue
+        checked += len(expected)
+        bad.extend(f"{month}：{rel}" for rel in sorted(expected) if found.get(rel) != expected[rel])
+    return {"months": months, "checked": checked, "bad": bad, "seconds": round(time.perf_counter() - started, 1)}
+
+
+def update_state(**values):
+    """更新 state.json 的部分欄位（網頁顯示同步時間與封存驗證結果用）。"""
+    path = DATA / "state.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    state.update(values)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def clean_bak(delete=False):
+    """bak/raw/ 裡的 .gz：內容與封存檔一致的才算可刪；delete=False 時只列出。"""
+    members, archives = load_manifest()["members"], {}
+    safe, keep = [], []
+    for path in sorted(BAK.rglob("*.jsonl.gz")):
+        rel = path.relative_to(BAK).as_posix().removesuffix(".gz")
+        member = members.get(rel)
+        try:
+            if member and member["month"] not in archives:
+                archives[member["month"]] = archive_digests(member["month"])
+            with gzip.open(path) as stream:
+                same = bool(member) and archives[member["month"]].get(rel) == digest(stream)
+        except (OSError, EOFError, tarfile.TarError, lzma.LZMAError, zlib.error):
+            same = False
+        (safe if same else keep).append(path)
+    size = sum(path.stat().st_size for path in safe)
+    if delete:
+        for path in safe:
+            path.unlink()
+        for folder in sorted((p for p in BAK.rglob("*") if p.is_dir()), reverse=True):
+            if not any(folder.iterdir()):
+                folder.rmdir()
+    return {"safe": safe, "keep": keep, "mb": round(size / MB, 1), "deleted": delete}
 
 
 def due_months():
@@ -715,6 +788,20 @@ def main(argv):
         result = sync_text(rebuild="--rebuild" in argv)
         print(datetime.now().isoformat(timespec="seconds"), json.dumps({**result, **text_usage()}, ensure_ascii=False))
         return 1 if result.get("failed") else 0
+    if len(argv) >= 2 and argv[1] == "verify":
+        now, result = datetime.now().astimezone().isoformat(timespec="seconds"), verify(argv[2:])
+        if not argv[2:]:  # 只驗證部分月份時不蓋掉整體結果
+            update_state(verify={"time": now, "checked": result["checked"], "bad": result["bad"]})
+        print(now, "封存驗證", json.dumps(result, ensure_ascii=False))
+        return 1 if result["bad"] else 0
+    if len(argv) >= 2 and argv[1] == "clean-bak":
+        result = clean_bak(delete="--yes" in argv)
+        for path in result["safe"]:
+            print("已刪除" if result["deleted"] else "可刪除", path)
+        for path in result["keep"]:
+            print("保留（沒有一致的封存）", path)
+        print(f"{len(result['safe'])} 個檔案、{result['mb']}MB" + ("" if result["deleted"] else "；確認後加 --yes 才會刪除"))
+        return 0
     if len(argv) < 2 or argv[1] != "pack":
         print(__doc__)
         return 2

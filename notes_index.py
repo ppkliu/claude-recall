@@ -3,7 +3,8 @@
 
 - 一則訊息一列；月份、專案只當篩選條件
 - 查詢一律用 LIKE：三個字元以上走 trigram 索引，兩個字的中文詞退回逐筆比對，結果都正確
-- 相關度排序：只在命中的結果上用 Python 算 BM25，不需要 detail=full 的大索引
+- 相關度排序：只在命中的結果上用 Python 算 BM25，不需要 detail=full 的大索引；
+  提問與每一輪的最終回答權重較高，工具呼叫的摘要較低
 
 用法: notes_index.py sync | rebuild
 """
@@ -23,6 +24,8 @@ ROLE = {"我": "Q", "我（中途插話）": "Q+", "我（回答提問）": "Q�
 HEAD = re.compile(r"^## (\S+)  (?:(\d{4}-\d\d-\d\d) (\d\d:\d\d))?(?:\s*<!-- L(\d+) -->)?\s*$")
 PASTE = re.compile(r'<\\?/?pasted_content id="([^"]+)">\n?')
 K1, B = 1.2, 0.75
+TOOL = "⚙ "  # 工具呼叫摘要行的開頭
+W_MAIN, W_MID, W_TOOL = 2.0, 1.0, 0.4  # 提問與最終回答、中間說明、工具呼叫摘要
 
 
 def parse(path):
@@ -142,6 +145,24 @@ def match_clause(query):
     return "body like ?", f"%{query}%"
 
 
+def weighted_tf(who, body, needle):
+    """命中次數依所在位置加權。
+
+    筆記把一輪裡連續的 AI 文字與工具呼叫放在同一則，所以最終回答就是最後一次工具呼叫之後的文字，
+    不必在匯出時另外標記。
+    """
+    text = body.lower()
+    if who != "A":
+        return W_MAIN * text.count(needle)
+    rows, tools, last = text.split("\n"), 0, -1
+    for i, row in enumerate(rows):
+        if row.startswith(TOOL):
+            tools += row.count(needle)
+            last = i
+    final = "\n".join(rows[last + 1 :]).count(needle)
+    return W_MAIN * final + W_TOOL * tools + W_MID * max(0, text.count(needle) - final - tools)
+
+
 def search(query, month="", proj="", sort="time", limit=200):
     """回傳 {sessions, hits, ms}；sessions 依時間或 BM25 相關度排序，每段最多 3 則命中。
 
@@ -172,7 +193,7 @@ def search(query, month="", proj="", sort="time", limit=200):
         for rowid, file, ts, who, line, body in rows:
             score = 0.0
             if rank:
-                tf = body.lower().count(needle) or 1
+                tf = weighted_tf(who, body, needle) or W_TOOL
                 score = idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * len(body) / avgdl))
             entry = sessions.setdefault(file, {"file": file, "hits": [], "score": 0.0})
             entry["hits"].append({"rowid": rowid, "ts": ts, "who": who, "line": line, "score": score, "body": body})
