@@ -28,12 +28,14 @@ WORK = Path(tempfile.mkdtemp(prefix="recall-test-"))
 os.environ["CHAT_SRC"] = str(WORK / "src")
 os.environ["CHAT_OUT"] = str(WORK / "data")
 os.environ["CODEX_SRC"] = str(WORK / "codex" / "sessions")
+os.environ["RECALL_MIRROR"] = str(WORK / "mirror")
 os.environ.pop("CODEX_ALL", None)
 os.environ.setdefault("RECALL_CORE", str(CORE))
 sys.path.insert(0, str(ROOT))
 
 import codex  # noqa: E402
 import export_chats  # noqa: E402
+import mirror  # noqa: E402
 import notes_index  # noqa: E402
 import raw_store  # noqa: E402
 import redact  # noqa: E402
@@ -649,6 +651,59 @@ class RecallTest(unittest.TestCase):
             body = "".join(server._deep_body("", "ragflow", "", ()))
         self.assertIn("深度搜尋完成", body)
         self.assertEqual(listed.call_count, 1)
+
+    def test_94_second_copy(self):
+        run = ["mirror.py"]
+        self.assertEqual(mirror.main(run), 0)  # 沒有目的地：不做事，也不提示
+        self.assertNotIn("mirror", server.sync_state())
+        mirror.DEST.mkdir()
+        self.assertEqual(mirror.main(run), 1)
+        self.assertIn("同一顆磁碟", server.warnings(server.sync_state())[0])
+        self.assertEqual(list(mirror.DEST.iterdir()), [])
+
+        plain = mirror.sync
+        with mock.patch.object(mirror, "sync", lambda: plain(allow_same_disk=True)):
+            gz = raw_store.RAW / PROJ / "ffffffff-09.jsonl.gz"
+            row = json.dumps(record("user", "2026-06-05T04:00:00Z", "sigma")).encode() + b"\n"
+            moment = time.mktime((2026, 6, 5, 12, 0, 0, 0, 0, -1))
+            gz.write_bytes(gzip.compress(row))
+            os.utime(gz, (moment, moment))
+            self.assertEqual(mirror.main(run), 0)
+            self.assertEqual(server.warnings(server.sync_state()), [])
+            for folder in mirror.FOLDERS:
+                want = {p.relative_to(raw_store.DATA): p.read_bytes() for p in (raw_store.DATA / folder).rglob("*") if p.is_file()}
+                got = {p.relative_to(mirror.DEST): p.read_bytes() for p in (mirror.DEST / folder).rglob("*") if p.is_file()}
+                self.assertTrue(want)
+                self.assertEqual(want, got)
+            self.assertEqual(mirror.sync()["copied"], 0)
+
+            # 來源壞掉：不蓋掉目的地好的那一份，頁首提示
+            copy = mirror.DEST / gz.relative_to(raw_store.DATA)
+            good = gz.read_bytes()
+            gz.write_bytes(good[:-6])
+            self.assertEqual(mirror.main(run), 1)
+            self.assertEqual(copy.read_bytes(), good)
+            self.assertIn("第二份備份有 1 個檔案失敗", server.warnings(server.sync_state())[0])
+            gz.write_bytes(good)
+            os.utime(gz, (moment, moment))
+            self.assertEqual(mirror.main(run), 0)
+
+            # 打包後：封存檔複製完成才刪掉目的地的 .gz；來源不見但沒有封存的檔案保留
+            lost = raw_store.RAW / PROJ / "99999999-06.jsonl.gz"
+            lost.write_bytes(good)
+            mirror.sync()
+            lost.unlink()
+            self.assertTrue(raw_store.pack("2026-06")["verified"])
+            self.assertEqual(mirror.sync()["removed"], 1)
+            self.assertFalse(copy.exists())
+            self.assertTrue((mirror.DEST / "raw/archive/2026-06.tar.xz").exists())
+            self.assertTrue((mirror.DEST / lost.relative_to(raw_store.DATA)).exists())
+
+            self.assertEqual(mirror.main([*run, "verify"]), 0)
+            with open(mirror.DEST / "raw/archive/2026-06.tar.xz", "r+b") as stream:
+                stream.write(b"x")
+            self.assertEqual(mirror.main([*run, "verify"]), 1)
+            self.assertIn("第二份備份驗證有 1 項不一致", server.warnings(server.sync_state())[0])
 
 
 if __name__ == "__main__":
