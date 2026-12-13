@@ -25,9 +25,12 @@ CORE = Path(os.environ.get("RECALL_CORE", ROOT / "core" / "target" / "release" /
 WORK = Path(tempfile.mkdtemp(prefix="recall-test-"))
 os.environ["CHAT_SRC"] = str(WORK / "src")
 os.environ["CHAT_OUT"] = str(WORK / "data")
+os.environ["CODEX_SRC"] = str(WORK / "codex" / "sessions")
+os.environ.pop("CODEX_ALL", None)
 os.environ.setdefault("RECALL_CORE", str(CORE))
 sys.path.insert(0, str(ROOT))
 
+import codex  # noqa: E402
 import export_chats  # noqa: E402
 import notes_index  # noqa: E402
 import raw_store  # noqa: E402
@@ -40,6 +43,10 @@ NEW = "bbbbbbbb-0000-0000-0000-000000000002"
 OLD_MONTH = "2026-10"
 SUB = f"{PROJ}/{OLD}/subagents/agent-a1.jsonl"
 HAS_CORE = CORE.is_file() and not os.environ.get("RECALL_NO_CORE")
+CODEX_CWD = "/home/u/codex_demo"
+CODEX_PROJ = "-home-u-codex-demo"
+CX_MAIN, CX_SUB, CX_EXEC, CX_GUARD = (f"019f0000-0000-7000-8000-00000000000{i}" for i in range(1, 5))
+CX_MONTH = "2026-09"
 needs_core = unittest.skipUnless(HAS_CORE, "recall-core 未建置（cd core && cargo build --release）")
 
 
@@ -54,6 +61,25 @@ def write_session(sid, rows, mtime=None, rel=None):
     if mtime:
         os.utime(path, (mtime, mtime))
     return path
+
+
+def write_codex(sid, rows, source="vscode", day="2026/09/03", mtime=None, **meta):
+    """寫一段 Codex 對話；rows 是 (記錄種類, 內容)。"""
+    stamp = day.replace("/", "-") + "T04:00:0"
+    head = {"id": sid, "session_id": sid, "cwd": CODEX_CWD, "source": source, "base_instructions": {"text": "x"}, **meta}
+    records = [{"type": "session_meta", "payload": head}] + [{"type": t, "payload": p} for t, p in rows]
+    path = WORK / "codex" / "sessions" / day / f"rollout-{day.replace('/', '-')}T04-00-00-{sid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps({"timestamp": f"{stamp}{min(i, 9)}Z", "ordinal": i, **r}, ensure_ascii=False) for i, r in enumerate(records)]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    moment = mtime or time.mktime((*map(int, day.split("/")), 12, 0, 0, 0, 0, -1))
+    os.utime(path, (moment, moment))
+    return path
+
+
+def message(role, *texts):
+    kind = "output_text" if role == "assistant" else "input_text"
+    return "response_item", {"type": "message", "role": role, "content": [{"type": kind, "text": t} for t in texts]}
 
 
 def collect(months, query, **options):
@@ -510,6 +536,88 @@ class RecallTest(unittest.TestCase):
         self.assertEqual(blocks[0]["text"], "看這個 貼上內容")
         self.assertIn("⚙ Bash ls -la", blocks[1]["text"])
         self.assertEqual(blocks[3]["text"], "_[圖片]_")
+
+    def test_92_codex_sessions(self):  # 排在最後：會多出新的專案與月份
+        ide = "# Context from my IDE setup:\n\n## Open tabs:\n- a.py\n\n## My request for Codex:\n幫我看 kappa 的問題\n"
+        attached = "# Files mentioned by the user:\n\n## note.txt: /x/kappa.txt\n\n## My request for Codex:\n"  # 只附檔案、沒有寫提問
+        patch = "*** Begin Patch\n*** Update File: kappa.py\n+x"
+        write_codex(CX_MAIN, [
+            message("developer", "kappa 系統指示"),
+            message("user", "# AGENTS.md instructions for /x\nkappa 規則", "<environment_context>kappa</environment_context>"),
+            message("user", ide),
+            ("event_msg", {"type": "item_completed", "item": {"text": "kappa 重複的事件"}}),
+            message("assistant", "我來看 kappa"),
+            ("response_item", {"type": "function_call", "name": "exec_command", "call_id": "c1",
+                               "arguments": json.dumps({"cmd": 'grep "kappa x" a\\b', "yield_time_ms": 1000})}),
+            ("response_item", {"type": "function_call_output", "call_id": "c1", "output": "kappa 第 3 行"}),
+            ("response_item", {"type": "custom_tool_call", "name": "apply_patch", "call_id": "c2", "input": patch}),
+            ("response_item", {"type": "custom_tool_call_output", "call_id": "c2", "output": [
+                {"type": "input_text", "text": "kappa 已套用"}, {"type": "input_image", "image_url": "data:kappa"}]}),
+            ("response_item", {"type": "function_call", "name": "spawn_agent", "call_id": "c3",
+                               "arguments": json.dumps({"task_name": "t", "message": "gAAAAABkappa"})}),
+            ("response_item", {"type": "web_search_call", "action": {"type": "search", "query": "kappa 文件"}}),
+            ("response_item", {"type": "reasoning", "summary": [], "encrypted_content": "kappa"}),
+            ("compacted", {"message": "", "replacement_history": ["kappa"]}),
+            message("assistant", "kappa 修好了"),
+        ])
+        write_codex(CX_SUB, [message("assistant", "子代理的 kappa 結論"), message("user", attached)],
+                    source={"subagent": {"thread_spawn": {"parent_thread_id": CX_MAIN}}}, session_id=CX_MAIN,
+                    parent_thread_id=CX_MAIN, subagent_history_start_ordinal=3, cwd="/elsewhere",
+                    agent_nickname="Tesla", agent_path="/root/check_kappa")
+        write_codex(CX_EXEC, [message("user", "kappa 批次")], source="exec")
+        write_codex(CX_GUARD, [message("user", "kappa 審查")], source={"subagent": {"other": "guardian"}}, parent_thread_id=CX_MAIN)
+        (WORK / "codex" / "session_index.jsonl").write_text(
+            json.dumps({"id": CX_MAIN, "thread_name": "舊標題"}) + "\n" + json.dumps({"id": CX_MAIN, "thread_name": "檢查 kappa"}) + "\n"
+        )
+        run_export("--raw")
+        main = f"{CODEX_PROJ}/codex-{CX_MAIN}.jsonl"
+        sub = f"{CODEX_PROJ}/codex-{CX_MAIN}/subagents/codex-{CX_SUB}.jsonl"
+        self.assertEqual({r for r in raw_store.all_sessions() if codex.is_codex(r)}, {main, sub})  # exec 與審查不收
+
+        page = server.ROOT / server.md_for(main)
+        title, blocks = notes_index.parse(page)
+        text = page.read_text(encoding="utf-8")
+        self.assertEqual((title, page.name), ("檢查 kappa", f"2026-09-03_codex-{CX_MAIN}.md"))
+        self.assertEqual((blocks[0]["who"], blocks[0]["text"], blocks[0]["line"]), ("Q", "幫我看 kappa 的問題", 4))
+        for gone in ("規則", "系統指示", "重複的事件", "gAAAA", "Open tabs"):
+            self.assertNotIn(gone, text)
+        self.assertIn('⚙ exec_command grep "kappa x" a\\b', text)
+        self.assertIn("⚙ apply_patch *** Begin Patch *** Update File: kappa.py", text)
+        sub_title, sub_blocks = notes_index.parse(server.ROOT / server.md_for(sub))
+        self.assertEqual((sub_title, sub_blocks[0]["text"]), ("子代理 Tesla check_kappa", "子代理的 kappa 結論"))
+
+        runs = {"python": {"engine": "python", "workers": 1}}
+        if HAS_CORE:
+            runs |= {"raw": {"engine": "rust", "store": False}, "store": {"engine": "rust"}}
+        for query, counts in (("kappa", [3, 3, 4]), ('"kappa x" a\\b', [0, 1, 0]), ("gAAAAAB", [0, 0, 0]), ('"', [0, 1, 0])):
+            got = {name: collect([CX_MONTH], query, **options) for name, options in runs.items()}
+            for name, events in got.items():
+                self.assertEqual([events[(t, CX_MONTH)]["unique"] for t in raw_store.TIERS], counts, (query, name))
+                for tier in raw_store.TIERS:
+                    self.assertEqual(events[(tier, CX_MONTH)]["hits"], got["python"][(tier, CX_MONTH)]["hits"], (query, name))
+
+        self.assertIn("kappa.txt", sub_blocks[1]["text"])
+        with running_server() as get:
+            listing = get(f"/?p={CODEX_PROJ}")
+            self.assertIn('<span class="tag">Codex</span>', listing)
+            self.assertNotIn('<span class="tag">Codex</span>', get(f"/?p={PROJ}"))
+            self.assertIn(f"rollout-2026-09-03T04-00-00-{CX_MAIN}.jsonl", get(f"/v?f={server.md_for(main)}"))
+            self.assertIn("kappa 第 3 行", get(f"/raw?r={main}&line=7"))
+            self.assertIn("所屬主對話", get(f"/raw?r={sub}&line=3"))
+
+        # 同月份已經有封存檔也能另外打包
+        self.assertIn(f"{CX_MONTH}-codex", raw_store.due_months())
+        self.assertTrue(raw_store.pack(f"{CX_MONTH}-codex")["verified"])
+        self.assertEqual(raw_store.verify()["bad"], [])
+        for path in (WORK / "codex" / "sessions").rglob("*.jsonl"):  # 原始檔被清除後仍可從封存檔搜尋
+            path.rename(path.with_suffix(".gone"))
+        codex.sources()
+        self.assertEqual(raw_store.locate(main)[0], "archive")
+        self.assertEqual(raw_store.available_months(CODEX_PROJ), [CX_MONTH])
+        got = collect([CX_MONTH], "kappa", proj=CODEX_PROJ, workers=1, engine="python")
+        self.assertEqual([got[(t, CX_MONTH)]["unique"] for t in raw_store.TIERS], [3, 3, 4])
+        with running_server() as get:
+            self.assertIn("已被清除", get(f"/v?f={server.md_for(main)}"))
 
 
 if __name__ == "__main__":
