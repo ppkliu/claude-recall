@@ -12,7 +12,10 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +29,7 @@ sys.path.insert(0, str(ROOT))
 import export_chats  # noqa: E402
 import notes_index  # noqa: E402
 import raw_store  # noqa: E402
+import redact  # noqa: E402
 import server  # noqa: E402
 
 PROJ = "-home-u-demo"
@@ -65,6 +69,24 @@ def run_export(*flags):
         export_chats.main()
     finally:
         sys.argv = old_argv
+
+
+@contextmanager
+def running_server():
+    """啟動測試伺服器，產生 get(路徑, cookie) -> 內文。"""
+    httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def get(path, cookie=""):
+        request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_port}{path}", headers={"Cookie": cookie})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read().decode("utf-8")
+
+    try:
+        yield get
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 class RecallTest(unittest.TestCase):
@@ -270,6 +292,9 @@ class RecallTest(unittest.TestCase):
                 got = collect([OLD_MONTH], "zebra-sub", workers=1, engine=engine)  # 子代理的提問與回答都算 C
                 self.assertEqual([got[(t, OLD_MONTH)]["unique"] for t in raw_store.TIERS], [0, 0, 2])
                 self.assertEqual({h["rel"] for h in got[("C", OLD_MONTH)]["hits"]}, {SUB})
+                # 索引不收子代理筆記，所以略過索引種類時，子代理的提問與回答仍要列出
+                got = collect([OLD_MONTH], "zebra-sub", workers=1, engine=engine, skip=server.INDEXED_KINDS)
+                self.assertEqual(got[("C", OLD_MONTH)]["unique"], 2)
                 got = collect([OLD_MONTH], "zebra-sum", workers=1, engine=engine)
                 self.assertEqual([h["kind"] for h in got[("A", OLD_MONTH)]["hits"]], ["摘要"])
                 # 工具呼叫只比對參數值：參數名稱 timeout、command 不算命中，值 120000 算
@@ -313,6 +338,157 @@ class RecallTest(unittest.TestCase):
         store.write_bytes(store.read_bytes()[:-3])
         self.assertIsNone(raw_store.text_fresh(new_rel))
         self.assertEqual(raw_store.sync_text()["built"], 1)
+
+    def test_14_rank_prefers_prompts_and_final_answers(self):
+        tf = notes_index.weighted_tf
+        turn = "先查 zeta\n⚙ Bash 找 zeta\n中間 zeta\n⚙ Read x\n結論 zeta"
+        self.assertAlmostEqual(tf("A", turn, "zeta"), 2.0 + 0.4 + 1.0 * 2)
+        self.assertEqual(tf("Q", "問 zeta", "zeta"), 2.0)
+        self.assertGreater(tf("A", "⚙ Bash x\n答案 zeta", "zeta"), tf("A", "中間 zeta\n⚙ Bash x", "zeta"))
+        self.assertGreater(tf("A", "中間 zeta\n⚙ Bash x", "zeta"), tf("A", "⚙ Bash zeta", "zeta"))
+
+    def test_15_deep_paging_and_project_filter(self):
+        original = server.PAGE
+        server.PAGE = 1
+        try:
+            with running_server() as get:
+                first = get(f"/?q=zebra-sub&deep=1&m={OLD_MONTH}")
+                self.assertIn(f'<option value="{PROJ}">', first)
+                self.assertIn("&t=C&o=1", first)
+                pages = [get(f"/?q=zebra-sub&p={PROJ}&deep=1&m={OLD_MONTH}&t=C&o={o}") for o in (0, 1, 2)]
+                self.assertIn(f'<option value="{PROJ}" selected>', pages[0])
+                self.assertIn("查完了", pages[0])  # 新的在前
+                self.assertNotIn("子代理任務", pages[0].split("共 2 筆", 1)[1])
+                self.assertIn("子代理任務", pages[1])
+                self.assertIn("較新的", pages[1])
+                self.assertNotIn("較舊的", pages[1])
+                self.assertIn("沒有更多結果", pages[2])
+                other = get(f"/?q=zebra-sub&p=-nope&deep=1&m={OLD_MONTH}")
+                self.assertNotIn("查完了", other)
+        finally:
+            server.PAGE = original
+
+    def test_16_subagent_links_to_parent_and_raw(self):
+        sub_md = server.md_for(SUB)
+        self.assertTrue(sub_md.endswith("-sub.md"))
+        self.assertEqual(server.raw_rel(sub_md), SUB)
+        main_md = server.md_for(f"{PROJ}/{OLD}.jsonl")
+        with running_server() as get:
+            for path in (f"/v?f={sub_md}", f"/raw?r={SUB}&line=1", f"/raw?f={sub_md}&line=1"):
+                body = get(path)
+                self.assertIn(f'所屬主對話：<a href="/v?f={main_md}">', body, path)
+            self.assertNotIn("所屬主對話", get(f"/v?f={main_md}"))
+            with self.assertRaises(urllib.error.HTTPError):
+                get("/v?f=../state.json")
+
+    def test_17_redact_secrets_only(self):
+        body = "a1B2c3D4" * 4
+        for text in (
+            "sk-" + body, "ghp_" + body, "hf_" + body, "ragflow-" + body, "AKIA" + "A1B2C3D4E5F6G7H8",
+            "eyJ" + body + "." + body + "." + body, "Authorization: Bearer " + body,
+            f"API_KEY={body}", f'{{"token": "{body}"}}', f'{{\\"password\\": \\"{body}\\"}}',
+        ):
+            masked = redact.redact(f"前 {text} 後")
+            self.assertNotIn(body[:8], masked, text[:12])
+            self.assertTrue(masked.startswith("前 ") and masked.endswith(" 後"), masked)
+        self.assertEqual(redact.redact("postgres://kb:pa55word@db:5432/x"), "postgres://kb:••••@db:5432/x")
+        self.assertEqual(redact.redact("PASSWORD=hunter22"), "PASSWORD=••••")
+        self.assertNotIn("MIIB", redact.redact("-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----"))
+        self.assertNotIn(body[8:24], redact.redact("…" + body))  # 片段從金鑰中間切開
+        for text in (
+            "token = request.headers['x1']", "password: string", "max_tokens=4096", "API_KEY=\nMODEL=qwen3-27b-chat",
+            "API_KEY=${RAGFLOW_KEY_2}", "ragflow-1-0-image-for-new-hosts-test", "task-sk-1", OLD, "http://localhost:8787/a@b",
+            "postgres://${USER}:${PASS}@db", "…完成第 3 步",
+        ):
+            self.assertEqual(redact.redact(text), text)
+
+    def test_18_server_masks_by_default_and_toggles(self):
+        key = "sk-" + "a1B2c3D4" * 4
+        rel = f"{PROJ}/cccccccc-0000-0000-0000-000000000003.jsonl"
+        now = time.strftime("%Y-%m-%dT12:00:00Z", time.gmtime())
+        write_session(None, [record("user", now, f"我的金鑰是 {key} zulu")], rel=rel)
+        run_export()
+        md = server.md_for(rel)
+        paths = (f"/v?f={md}", f"/txt?f={md}", f"/raw?r={rel}&line=1", "/?q=zulu", "/?q=zulu&deep=1")
+        middle = "a1B2c3D4" * 12
+        self.assertNotIn(middle[:40], server.cut_shown(middle + " zulu"))
+        self.assertEqual(server.cut_shown("一般文字 zulu"), "一般文字 zulu")
+        with running_server() as get:
+            for path in paths:
+                masked, plain = get(path), get(path, cookie="a=1; mask=0")
+                self.assertIn("zulu", masked, path)
+                self.assertNotIn(key[:12], masked, path)
+                self.assertIn(key, plain, path)
+        self.assertIn(key, (server.ROOT / md).read_text(encoding="utf-8"))  # 檔案不動
+
+    def test_91_verify_and_clean_bak(self):  # 依字母順序排在 test_3 打包之後
+        result = raw_store.verify()
+        self.assertEqual((result["bad"], result["checked"]), ([], 2))
+        extra = raw_store.BAK / PROJ / "dddddddd.jsonl.gz"  # 沒有封存的檔案不能刪
+        extra.write_bytes(b"not gzip")
+        listed = raw_store.clean_bak()
+        self.assertEqual((len(listed["safe"]), listed["keep"]), (2, [extra]))
+        self.assertTrue(all(p.exists() for p in listed["safe"]))  # 預設只列出
+        raw_store.clean_bak(delete=True)
+        self.assertEqual([p for p in raw_store.BAK.rglob("*") if p.is_file()], [extra])
+        archive = raw_store.ARCHIVE / f"{OLD_MONTH}.tar.xz"
+        good = archive.read_bytes()
+        try:
+            archive.write_bytes(good[: len(good) // 2])
+            self.assertTrue(raw_store.verify()["bad"])
+            self.assertEqual(raw_store.main(["raw_store.py", "verify"]), 1)
+            self.assertIn("封存檔驗證有", server.warnings(server.sync_state())[0])
+        finally:
+            archive.write_bytes(good)
+        self.assertEqual(raw_store.main(["raw_store.py", "verify"]), 0)
+        self.assertEqual(server.warnings(server.sync_state()), [])
+
+    def test_20_stale_sync_warning_and_log_rotation(self):
+        now = datetime.now().astimezone()
+        state = {"md": (now - timedelta(hours=5)).isoformat(), "raw": (now - timedelta(hours=30)).isoformat()}
+        self.assertEqual(server.warnings(state, now), ["精簡檔同步已 5 小時沒有更新"])
+        log = export_chats.OUT / "export.log"
+        log.write_text("x" * 50)
+        self.assertFalse(export_chats.rotate_log(limit=100))
+        self.assertTrue(export_chats.rotate_log(limit=10))
+        self.assertFalse(log.exists())
+        self.assertEqual((export_chats.OUT / "export.log.1").read_text(), "x" * 50)
+
+    def test_21_export_rules(self):
+        stamp = "2026-10-05T04:00:00Z"
+        paste = '看這個 <pasted_content id="p1">\n貼上內容\n</pasted_content id="p1">'
+        rows = [
+            record("user", stamp, "略過的說明", isMeta=True),
+            record("user", stamp, paste),
+            record("assistant", stamp, [
+                {"type": "thinking", "thinking": "不匯出的思考"},
+                {"type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": {}},
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "ls\n -la", "description": ""}},
+            ]),
+            record("user", stamp, [
+                {"type": "tool_result", "tool_use_id": "b1", "content": "不匯出的輸出"},
+                {"type": "tool_result", "tool_use_id": "q1", "content": [{"type": "text", "text": "選 A"}]},
+                {"type": "image"},
+            ]),
+            {"type": "attachment", "timestamp": stamp,
+             "attachment": {"type": "queued_command", "origin": {"kind": "human"}, "prompt": "順便看一下"}},
+            {"type": "custom-title", "customTitle": "自訂標題"},
+        ]
+        path = WORK / "rules.jsonl"
+        path.write_text("壞掉的行\n" + "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+        first, title, parts = export_chats.convert(path)
+        text = "\n".join(parts)
+        self.assertEqual((first, title), (stamp, "自訂標題"))
+        for gone in ("略過的說明", "不匯出的思考", "不匯出的輸出"):
+            self.assertNotIn(gone, text)
+        page = WORK / "2026-10-05_rules.md"
+        page.write_text("# 自訂標題\n" + text + "\n", encoding="utf-8")
+        _, blocks = notes_index.parse(page)
+        self.assertEqual([b["who"] for b in blocks], ["Q", "A", "Q答", "Q", "Q+"])
+        self.assertEqual((blocks[0]["tags"], blocks[0]["line"]), (["p1"], 3))
+        self.assertEqual(blocks[0]["text"], "看這個 貼上內容")
+        self.assertIn("⚙ Bash ls -la", blocks[1]["text"])
+        self.assertEqual(blocks[3]["text"], "_[圖片]_")
 
 
 if __name__ == "__main__":
