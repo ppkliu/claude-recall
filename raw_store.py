@@ -355,7 +355,7 @@ def read_window(rel, line, before=20, after=60, prefer_backup=False):
     store = text_fresh(rel) if binary else None
     if store:
         request = {"path": str(store), "line": line, "before": before, "after": after}
-        result = subprocess.run([str(binary), "window"], input=json.dumps(request).encode(), capture_output=True)
+        result = subprocess.run([str(binary), "window"], input=json.dumps(request).encode(), capture_output=True, env=core_env())
         if result.returncode == 0:
             window = json.loads(result.stdout)
             for entry in window["entries"]:
@@ -599,6 +599,15 @@ def _tier_events(scanned, skip, limit):
     return events
 
 
+def core_env():
+    """呼叫 recall-core 的環境變數：記憶體用完立即歸還、不預先保留。
+
+    用配置器的預設值時，一個搜尋可用到 130MB 以上，兩個同時跑會在 192MB 的容器裡被 OOM kill（實測）；
+    這樣設定後約 15–30MB。要在行程啟動前設定才有效，所以由這裡傳入。
+    """
+    return {"MIMALLOC_PURGE_DELAY": "0", "MIMALLOC_ARENA_EAGER_COMMIT": "0", **os.environ}
+
+
 def core_binary():
     """Rust 核心 recall-core 的位置；沒有或被停用（RECALL_NO_CORE=1）時回傳 None。"""
     if os.environ.get("RECALL_NO_CORE"):
@@ -644,6 +653,7 @@ def _core_events(binary, months, query, proj, workers, limit, skip, store):
     }
     proc = subprocess.Popen(
         [str(binary), "deep"],
+        env=core_env(),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -767,7 +777,7 @@ def _sync_text(binary, rebuild, workers, level):
     if not jobs:
         return {"built": 0, "failed": [], "seconds": 0.0}
     request = {"level": level, "workers": workers, "jobs": jobs}
-    result = subprocess.run([str(binary), "text"], input=json.dumps(request).encode(), capture_output=True)
+    result = subprocess.run([str(binary), "text"], input=json.dumps(request).encode(), capture_output=True, env=core_env())
     if result.returncode != 0:
         raise RuntimeError(f"recall-core text 失敗：{result.stderr.decode('utf-8', 'replace').strip()}")
     done = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]

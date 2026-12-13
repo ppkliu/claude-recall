@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -28,7 +29,7 @@ use serde_json::{json, Value};
 
 use crate::extract::{dedupe_key, match_form, noise_regex, raw_form, snippet, texts_of, tier_of, TIERS};
 use crate::scan::{scan_block, scan_lines};
-use crate::store::{parse_record, read_footer, read_frame, Frame};
+use crate::store::{parse_record, read_footer, read_frame, Footer, Frame};
 
 const MB: f64 = 1_048_576.0;
 
@@ -175,10 +176,54 @@ fn run_raw(search: &Search, job: &RawJob) -> (usize, Found) {
     }
 }
 
-/// 文字庫的一個 frame。
-fn run_frame(search: &Search, target: &Target, file: &File, frame: &Frame) -> Found {
+/// 一段對話的文字庫。只記目錄不留著開啟的檔案，對話再多也不會用完檔案描述元（預設上限 1024）。
+struct Store<'a> {
+    target: &'a Target,
+    path: &'a str,
+    identity: (u64, u64),
+    footer: Footer,
+}
+
+/// (裝置, inode)：匯出時以改名替換整個檔案，inode 不同就表示目錄已經對不上。
+fn identity(file: &File) -> io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+impl<'a> Store<'a> {
+    fn open(target: &'a Target) -> Option<Self> {
+        let path = target.text.as_deref()?;
+        let (file, footer) = read_footer(path).ok()?;
+        Some(Store {
+            target,
+            path,
+            identity: identity(&file).ok()?,
+            footer,
+        })
+    }
+
+    fn reopen(&self) -> Option<File> {
+        let file = File::open(self.path).ok()?;
+        (identity(&file).ok()? == self.identity).then_some(file)
+    }
+}
+
+/// 文字庫的一個 frame。搜尋途中文字庫被替換時，改掃這段對話的原始紀錄，只取同一段的結果
+/// （同一段對話有多個 frame 時會重複，由合併時的去重處理）。
+fn run_frame(search: &Search, store: &Store, tier: usize, frame: &Frame) -> Found {
+    let target = store.target;
+    let Some(file) = store.reopen() else {
+        let job = if target.kind == "archive" {
+            RawJob::Archive(target.month, &target.path, HashSet::from([target.rel.as_str()]))
+        } else {
+            RawJob::File(target)
+        };
+        let mut found = run_raw(search, &job).1;
+        found.cands.retain(|c| c.tier == tier);
+        return found;
+    };
     let mut found = Found::default();
-    match read_frame(file, frame) {
+    match read_frame(&file, frame) {
         Ok(data) => {
             found.bytes = data.len() as u64;
             scan_block(&data, &search.finder, 0, &mut |_, raw| {
@@ -272,12 +317,12 @@ pub fn deep(text: &str) -> Result<(), String> {
     let mut raw_targets = Vec::new();
     for t in &targets {
         sessions[t.month].0 += 1;
-        match t.text.as_deref().map(read_footer) {
-            Some(Ok((file, footer))) => {
+        match Store::open(t) {
+            Some(store) => {
                 sessions[t.month].1 += 1;
-                stores.push((t, file, footer));
+                stores.push(store);
             }
-            _ => raw_targets.push(t),
+            None => raw_targets.push(t),
         }
     }
 
@@ -312,14 +357,12 @@ pub fn deep(text: &str) -> Result<(), String> {
     let mut out = io::stdout().lock();
     for (tier, name) in TIERS.iter().enumerate() {
         let tier_started = Instant::now();
-        let work: Vec<(usize, &Frame)> = stores
+        let work: Vec<(&Store, &Frame)> = stores
             .iter()
-            .enumerate()
-            .flat_map(|(i, (_, _, footer))| footer.tiers.get(tier).into_iter().flatten().map(move |f| (i, f)))
+            .flat_map(|s| s.footer.tiers.get(tier).into_iter().flatten().map(move |f| (s, f)))
             .collect();
-        let results = run_pool(&work, workers, |(i, frame)| {
-            let (target, file, _) = &stores[*i];
-            (target.month, run_frame(&search, target, file, frame))
+        let results = run_pool(&work, workers, |(store, frame)| {
+            (store.target.month, run_frame(&search, store, tier, frame))
         });
         let mut by_month: Vec<Found> = (0..months.len()).map(|_| Found::default()).collect();
         for (month, found) in results {
@@ -393,4 +436,46 @@ fn merge(
         "errors": slot.errors,
         "engine": "rust",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::build;
+
+    /// 搜尋途中文字庫被替換時，改讀原始紀錄，結果不變。
+    #[test]
+    fn replaced_store_falls_back_to_raw() {
+        let dir = std::env::temp_dir().join(format!("recall-search-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (raw, text) = (dir.join("s.jsonl"), dir.join("s.jsonl.rtx"));
+        let data = concat!(
+            r#"{"type":"user","timestamp":"t1","message":{"content":"zeta 問題"}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"t2","message":{"content":[{"type":"tool_result","content":"zeta 輸出"}]}}"#,
+            "\n"
+        );
+        std::fs::write(&raw, data).unwrap();
+        build(data.as_bytes(), "p/s.jsonl", &text, 3, &noise_regex()).unwrap();
+        let request = json!({"query": "zeta", "months": [{"month": "m", "targets": [{
+            "rel": "p/s.jsonl", "kind": "source", "path": raw.to_str(), "text": text.to_str()}]}]});
+        let request = parse(&request.to_string()).unwrap();
+        let store = Store::open(&request.targets[0]).unwrap();
+        let run = |tier: usize| {
+            let found = run_frame(&request.search, &store, tier, &store.footer.tiers[tier][0]);
+            assert!(found.errors.is_empty());
+            found
+                .cands
+                .iter()
+                .map(|c| (c.line, c.kind.clone(), c.snippet.clone()))
+                .collect::<Vec<_>>()
+        };
+        let before = (run(0), run(2));
+        assert_eq!((before.0.len(), before.1.len()), (1, 1));
+        std::fs::write(dir.join("new"), "壞掉的新檔").unwrap();
+        std::fs::rename(dir.join("new"), &text).unwrap();
+        assert!(store.reopen().is_none());
+        assert_eq!((run(0), run(2)), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
