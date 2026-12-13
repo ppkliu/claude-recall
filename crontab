@@ -1,7 +1,8 @@
 # 精簡檔每小時同步（只處理有變動的對話，通常 1 秒內）；完整備份每天 03:30
 5 * * * * CHAT_SRC=/src CHAT_OUT=/archive /usr/local/bin/python3 /app/export_chats.py >> /archive/export.log 2>&1
 30 3 * * * CHAT_SRC=/src CHAT_OUT=/archive /usr/local/bin/python3 /app/export_chats.py --raw >> /archive/export.log 2>&1
-# 每月 1 日 04:30 把上個月以前的 .gz 打包成 raw/archive/<YYYY-MM>.tar.xz（驗證 SHA-256 後才把 .gz 移到 bak/）
-30 4 1 * * CHAT_SRC=/src CHAT_OUT=/archive /usr/local/bin/python3 /app/raw_store.py pack >> /archive/export.log 2>&1
+# 每月 1–7 日 04:30 把上個月以前的 .gz 打包成 raw/archive/<YYYY-MM>.tar.xz（驗證 SHA-256 後才把 .gz 移到 bak/）。
+# 已打包的月份會略過；連續 7 天是為了補上關機錯過或失敗的那次
+30 4 1-7 * * CHAT_SRC=/src CHAT_OUT=/archive /usr/local/bin/python3 /app/raw_store.py pack >> /archive/export.log 2>&1
 # 每月 15 日 04:30 重新驗證所有封存檔的 SHA-256；有問題時網頁頂端會提示
 30 4 15 * * CHAT_SRC=/src CHAT_OUT=/archive /usr/local/bin/python3 /app/raw_store.py verify >> /archive/export.log 2>&1

@@ -184,7 +184,7 @@ def sync_state():
 
 
 def warnings(state, now=None):
-    """同步停擺或封存驗證失敗時的提示；排程失敗時沒有其他地方看得到。"""
+    """同步停擺、打包失敗或封存驗證失敗時的提示；排程失敗時沒有其他地方看得到。"""
     now, out = now or datetime.now().astimezone(), []
     for key, name in (("md", "精簡檔同步"), ("raw", "完整備份")):
         try:
@@ -193,6 +193,8 @@ def warnings(state, now=None):
             continue
         if hours > STALE_HOURS[key]:
             out.append(f"{name}已 {hours:.0f} 小時沒有更新")
+    if failed := (state.get("pack") or {}).get("failed"):
+        out.append(f"封存失敗：{'、'.join(sorted(failed))}（詳見 export.log）")
     if bad := (state.get("verify") or {}).get("bad"):
         out.append(f"封存檔驗證有 {len(bad)} 項不一致")
     return out
@@ -431,7 +433,8 @@ def _deep_page(proj, query, month, tier, offset, skip):
 
 
 def _deep_body(proj, query, month, skip):
-    months = [month] if month else raw_store.available_months(proj)
+    targets = raw_store.month_targets(proj)
+    months = [month] if month else raw_store.available_months(targets=targets)
     engine = "Rust 核心" if raw_store.core_binary() else "Python 行程"
     names = dict(raw_store.TIER_NAMES)
     if skip:
@@ -447,7 +450,7 @@ def _deep_body(proj, query, month, skip):
     mark, titles, started = marker(query), {}, time.perf_counter()
     totals = dict.fromkeys(raw_store.TIERS, 0)
     try:
-        for event in raw_store.deep_events(months, query, proj=proj, limit=PAGE, skip=skip):
+        for event in raw_store.deep_events(months, query, proj=proj, limit=PAGE, skip=skip, targets=targets):
             totals[event["tier"]] += event["unique"]
             if not event["unique"] and not event.get("errors"):
                 continue

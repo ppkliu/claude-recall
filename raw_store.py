@@ -274,14 +274,17 @@ def verify(months=()):
     return {"months": months, "checked": checked, "bad": bad, "seconds": round(time.perf_counter() - started, 1)}
 
 
-def update_state(**values):
-    """更新 state.json 的部分欄位（網頁顯示同步時間與封存驗證結果用）。"""
-    path = DATA / "state.json"
+def read_state():
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
+        return json.loads((DATA / "state.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        state = {}
-    state.update(values)
+        return {}
+
+
+def update_state(**values):
+    """更新 state.json 的部分欄位（網頁顯示同步時間、打包與封存驗證結果用）。"""
+    path = DATA / "state.json"
+    state = {**read_state(), **values}
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
@@ -317,6 +320,25 @@ def due_months():
     current = time.strftime("%Y-%m")
     found = {archive_of(rel, months, path) for rel, path in hot_files()}
     return sorted(m for m in found if m[:7] < current and not (ARCHIVE / f"{m}.tar.xz").exists())
+
+
+def pack_all(months):
+    """逐月打包；一個月份失敗不影響其他月份。失敗的月份記在 state.json，網頁頁首會提示，下次成功後消失。"""
+    failed = {}
+    for month in months:
+        try:
+            result = pack(month)
+        except (OSError, EOFError, RuntimeError, tarfile.TarError, lzma.LZMAError, zlib.error) as error:
+            result = {"month": month, "error": f"{type(error).__name__}：{error}"}
+            failed[month] = result["error"]
+        print(datetime.now().isoformat(timespec="seconds"), json.dumps(result, ensure_ascii=False), flush=True)
+    before = (read_state().get("pack") or {}).get("failed") or {}
+    kept = {m: e for m, e in before.items() if m not in months}
+    if months:
+        update_state(
+            pack={"time": datetime.now().astimezone().isoformat(timespec="seconds"), "failed": {**kept, **failed}}
+        )
+    return failed
 
 
 # ---------- 原始紀錄轉成可讀文字 ----------
@@ -491,8 +513,8 @@ def month_targets(proj=""):
     return found
 
 
-def available_months(proj=""):
-    return sorted(month_targets(proj), reverse=True)
+def available_months(proj="", targets=None):
+    return sorted(month_targets(proj) if targets is None else targets, reverse=True)
 
 
 def tier_of(kind, rel):
@@ -562,12 +584,13 @@ def merge_tier(cands, seen, skip, limit):
     return hits[:limit], unique
 
 
-def deep_search(month, query, proj=""):
-    """Python 版：掃描一個月份的原始紀錄，回傳三段的候選結果（尚未合併）。"""
+def deep_search(month, query, proj="", targets=None):
+    """Python 版：掃描一個月份的原始紀錄，回傳三段的候選結果（尚未合併）。targets 是這個月份的檔案清單。"""
     needle = query.lower()
     raw_needle = raw_form(needle)
     started = time.perf_counter()
-    targets = month_targets(proj).get(month, [])
+    if targets is None:
+        targets = month_targets(proj).get(month, [])
     cands, raw_lines, stats = [], 0, {"bytes": 0}
 
     def scan(rel, stream):
@@ -644,25 +667,29 @@ def core_binary():
     return path if path.is_file() and os.access(path, os.X_OK) else None
 
 
-def deep_events(months, query, proj="", workers=DEEP_WORKERS, limit=100, engine="auto", skip=(), store=True):
+def deep_events(
+    months, query, proj="", workers=DEEP_WORKERS, limit=100, engine="auto", skip=(), store=True, targets=None
+):
     """分段的深度搜尋，產生事件 {tier, month, hits, ...}；命中依時間由新到舊。
 
     engine：auto（有 Rust 核心就用，否則 Python）、rust、python。三條路徑的結果相同。
     Rust：依 A → B → C 的順序，每段完成就輸出所有月份；store=True 時有最新文字庫的對話讀文字庫。
     Python：沒有文字庫可讀，依月份掃描原始紀錄，每個月份完成就輸出它的三段。
     skip：不列出的種類（索引已經列出的提問與回答）。
+    targets：month_targets(proj) 的結果；呼叫端已經算過時傳入，不必再找一次所有檔案。
     """
+    if targets is None:
+        targets = month_targets(proj)
     binary = core_binary() if engine in ("auto", "rust") else None
     if engine == "rust" and not binary:
         raise FileNotFoundError("recall-core 不存在；設定 RECALL_CORE 或先建置 core/")
     if binary:
-        yield from _core_events(binary, months, query, proj, workers, limit, skip, store)
+        yield from _core_events(binary, months, query, targets, workers, limit, skip, store)
     else:
-        yield from _python_events(months, query, proj, workers, limit, skip)
+        yield from _python_events(months, query, proj, workers, limit, skip, targets)
 
 
-def _core_events(binary, months, query, proj, workers, limit, skip, store):
-    targets = month_targets(proj)
+def _core_events(binary, months, query, targets, workers, limit, skip, store):
     manifest = load_manifest()
 
     def target(rel, kind, path):
@@ -705,7 +732,7 @@ def _core_events(binary, months, query, proj, workers, limit, skip, store):
         proc.stderr.close()
 
 
-def _python_events(months, query, proj, workers, limit, skip):
+def _python_events(months, query, proj, workers, limit, skip, targets):
     """沒有 Rust 核心時的備援：用行程而不是執行緒，因為逐行解析 JSON 時 GIL 不會釋放。
     每次搜尋才建立行程池（forkserver），閒置時不多占記憶體。
     """
@@ -718,12 +745,12 @@ def _python_events(months, query, proj, workers, limit, skip):
 
     if workers <= 1 or len(months) <= 1:
         for month in months:
-            yield from events(deep_search(month, query, proj))
+            yield from events(deep_search(month, query, proj, targets.get(month, [])))
         return
     context = multiprocessing.get_context("forkserver")
     pool = ProcessPoolExecutor(max_workers=min(workers, len(months)), mp_context=context)
     try:
-        futures = [pool.submit(deep_search, month, query, proj) for month in months]
+        futures = [pool.submit(deep_search, month, query, proj, targets.get(month, [])) for month in months]
         for done in as_completed(futures):
             yield from events(done.result())
     finally:  # 使用者離開頁面時，還沒開始的月份不再掃描
@@ -846,10 +873,7 @@ def main(argv):
     months = argv[2:] or due_months()
     if not months:
         print(f"{datetime.now().isoformat(timespec='seconds')} 沒有需要封存的月份")
-    for month in months:
-        result = pack(month)
-        print(datetime.now().isoformat(timespec="seconds"), json.dumps(result, ensure_ascii=False), flush=True)
-    return 0
+    return 1 if pack_all(months) else 0
 
 
 if __name__ == "__main__":
