@@ -454,7 +454,7 @@ def merge_tier(cands, seen, skip, limit):
         if c["key"] in seen:
             continue
         seen.add(c["key"])
-        if c["kind"] not in skip:
+        if c["tier"] == "C" or c["kind"] not in skip:  # C 段的提問與回答來自子代理，索引沒有收，不能略過
             hits.append(c)
     unique = len(hits)
     hits.sort(key=lambda c: c["ts"], reverse=True)  # 穩定排序

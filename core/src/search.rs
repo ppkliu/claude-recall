@@ -373,7 +373,8 @@ fn merge(
         .cands
         .iter()
         .filter(|c| seen.insert(c.key))
-        .filter(|c| !skip.contains(&c.kind))
+        // C 段的提問與回答來自子代理，索引沒有收，不能略過
+        .filter(|c| tier == "C" || !skip.contains(&c.kind))
         .collect();
     let unique = hits.len();
     hits.sort_by(|a, b| b.ts.cmp(&a.ts)); // 穩定排序：同一時間維持 (對話, 行號, 序號) 的順序
