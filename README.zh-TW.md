@@ -67,6 +67,18 @@ CODEX_TITLES=/home/you/.codex/session_index.jsonl
 
 第一次啟動前請先自己建立資料目錄。目錄不存在時，Docker 會用 root 建立，容器就無法寫入。
 
+### 另一顆硬碟的第二份備份（選用）
+
+對話紀錄和備份通常在同一顆磁碟。想在別處再放一份，先在另一顆實體硬碟建立目錄，寫進 `.env`，再執行 `docker compose up -d`：
+
+```bash
+MIRROR_DIR=/mnt/other-disk/claude-recall-backup
+```
+
+每天複製三次 `raw/` 與 `md/`，並比對 SHA-256。頁首會顯示上次複製的時間，失敗時也會提示。要立即複製，執行 `docker exec -u 1000 claude-recall python3 /app/mirror.py`。這份複本沒有加密，可能含金鑰，不要放進雲端同步資料夾。
+
+還原時，把 `raw/` 與 `md/` 複製回空的資料目錄再啟動容器，搜尋索引與文字庫會自動重建。
+
 ## 不用 Docker
 
 需要 Python 3.9 以上。搜尋索引需要 SQLite 3.34 以上；SQLite 較舊時，搜尋會退回逐檔掃描。
@@ -98,6 +110,7 @@ python3 -m unittest discover -s tests
 | `CHAT_SRC` | `~/.claude/projects` | 來源紀錄（不用 Docker 時） |
 | `CODEX_DIR`／`CODEX_TITLES` | 未設定 | 主機上 Codex CLI 的對話目錄與標題清單（Compose） |
 | `CODEX_ALL` | 未設定 | 設 `1` 時也收錄 `codex exec` 與權限審查 |
+| `MIRROR_DIR` | 未設定 | 另一顆硬碟上放第二份備份的目錄（Compose） |
 | `CODEX_SRC` | `~/.codex/sessions` | Codex CLI 的對話（不用 Docker 時；目錄存在就自動收錄） |
 | `CHAT_OUT` | `~/claude-recall-data` | 輸出目錄（不用 Docker 時） |
 | `DEEP_WORKERS` | `3` | 深度搜尋同時掃描的月份數 |
@@ -133,6 +146,7 @@ Claude Code 刪掉原始對話後，筆記和備份仍會保留。
 | 完整備份 | 每天 03:30 | 約 24 小時 |
 | 每月封存 | 每月 1–7 日 04:30 | 只處理已結束的月份；已封存的略過 |
 | 封存檔驗證（SHA-256） | 每月 15 日 04:30 | 約 1 個月 |
+| 第二份備份（選用） | 每天 05:00、13:00、21:00；每月 15 日 05:45 驗證 | 約 8 小時 |
 
 同步停擺或封存檔驗證失敗時，網頁頂端會顯示提示。
 

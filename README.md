@@ -58,6 +58,18 @@ Only these two paths are mounted, read-only. The rest of `~/.codex` holds login 
 
 Create the data directory yourself before the first start. If it is missing, Docker creates it as root, and the container cannot write to it.
 
+### Second copy on another disk (optional)
+
+Session logs and their backups usually sit on the same disk. To keep a second copy elsewhere, create a directory on another physical disk and add it to `.env`, then run `docker compose up -d`:
+
+```bash
+MIRROR_DIR=/mnt/other-disk/claude-recall-backup
+```
+
+`raw/` and `md/` are copied three times a day and checked with SHA-256. The page header shows the last copy and warns when it fails. To copy now, run `docker exec -u 1000 claude-recall python3 /app/mirror.py`. The copy is not encrypted and may contain API keys, so keep it out of cloud-synced folders.
+
+To restore, copy `raw/` and `md/` back into an empty data directory and start the container. The search index and text store are rebuilt automatically.
+
 ## Without Docker
 
 Requires Python 3.9 or later. The search index needs SQLite 3.34 or later; with an older SQLite, search falls back to scanning the notes.
@@ -89,6 +101,7 @@ python3 -m unittest discover -s tests
 | `CHAT_SRC` | `~/.claude/projects` | Source logs (when run without Docker) |
 | `CODEX_DIR` / `CODEX_TITLES` | not set | Codex CLI session directory and title list on the host (Compose) |
 | `CODEX_ALL` | not set | `1` also includes `codex exec` runs and approval reviews |
+| `MIRROR_DIR` | not set | Directory on another disk for the second copy (Compose) |
 | `CODEX_SRC` | `~/.codex/sessions` | Codex CLI sessions (when run without Docker; used automatically if present) |
 | `CHAT_OUT` | `~/claude-recall-data` | Output directory (when run without Docker) |
 | `DEEP_WORKERS` | `3` | Months scanned at the same time by deep search |
@@ -124,6 +137,7 @@ Notes and backups are never deleted, even after Claude Code removes the original
 | Raw backup | daily at 03:30 | about 24 hours |
 | Monthly archive | 1st–7th of each month at 04:30 | finished months only; packed months are skipped |
 | Archive check (SHA-256) | 15th of each month at 04:30 | about 1 month |
+| Second copy (optional) | 05:00, 13:00, 21:00; checked on the 15th at 05:45 | about 8 hours |
 
 The page header shows a warning when a sync is overdue or an archive fails its check.
 
