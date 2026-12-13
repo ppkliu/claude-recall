@@ -5,6 +5,7 @@
 """
 
 import fcntl
+import gzip
 import json
 import os
 import resource
@@ -19,6 +20,7 @@ import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = Path(os.environ.get("RECALL_CORE", ROOT / "core" / "target" / "release" / "recall-core"))
@@ -618,6 +620,35 @@ class RecallTest(unittest.TestCase):
         self.assertEqual([got[(t, CX_MONTH)]["unique"] for t in raw_store.TIERS], [3, 3, 4])
         with running_server() as get:
             self.assertIn("已被清除", get(f"/v?f={server.md_for(main)}"))
+
+    def test_93_pack_continues_after_a_failed_month(self):
+        bad, good = (raw_store.RAW / PROJ / f"eeeeeeee-{m}.jsonl.gz" for m in ("07", "08"))
+        row = json.dumps(record("user", "2026-08-05T04:00:00Z", "lambda")).encode() + b"\n"
+        for path, data, month in ((bad, gzip.compress(row)[:-6], 7), (good, gzip.compress(row), 8)):
+            path.write_bytes(data)
+            moment = time.mktime((2026, month, 5, 12, 0, 0, 0, 0, -1))
+            os.utime(path, (moment, moment))
+        self.assertEqual([m for m in raw_store.due_months() if m < "2026-09"], ["2026-07", "2026-08"])
+        self.assertEqual(raw_store.main(["raw_store.py", "pack", "2026-07", "2026-08"]), 1)
+        self.assertTrue(bad.exists())  # 失敗的月份原檔不動，其他月份照常打包
+        self.assertFalse((raw_store.ARCHIVE / "2026-07.tar.xz").exists())
+        self.assertTrue((raw_store.ARCHIVE / "2026-08.tar.xz").exists())
+        self.assertFalse(good.exists())
+        self.assertIn("封存失敗：2026-07", server.warnings(server.sync_state())[0])
+        self.assertEqual(raw_store.main(["raw_store.py", "pack", "2026-08"]), 0)  # 沒重試到的失敗仍保留
+        self.assertIn("封存失敗：2026-07", server.warnings(server.sync_state())[0])
+        stat = bad.stat()
+        bad.write_bytes(gzip.compress(row))
+        os.utime(bad, (stat.st_mtime, stat.st_mtime))  # 月份由修改時間決定
+        self.assertEqual(raw_store.main(["raw_store.py", "pack", "2026-07"]), 0)
+        self.assertEqual(server.warnings(server.sync_state()), [])
+        self.assertEqual(raw_store.verify(["2026-07", "2026-08"])["bad"], [])
+
+    def test_23_deep_page_lists_files_once(self):
+        with mock.patch.object(raw_store, "month_targets", wraps=raw_store.month_targets) as listed:
+            body = "".join(server._deep_body("", "ragflow", "", ()))
+        self.assertIn("深度搜尋完成", body)
+        self.assertEqual(listed.call_count, 1)
 
 
 if __name__ == "__main__":
