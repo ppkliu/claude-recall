@@ -7,6 +7,8 @@
 import fcntl
 import json
 import os
+import resource
+import subprocess
 import sys
 import tempfile
 import threading
@@ -338,6 +340,25 @@ class RecallTest(unittest.TestCase):
         store.write_bytes(store.read_bytes()[:-3])
         self.assertIsNone(raw_store.text_fresh(new_rel))
         self.assertEqual(raw_store.sync_text()["built"], 1)
+
+    @needs_core
+    def test_22_deep_search_with_few_file_descriptors(self):
+        """對話數超過檔案描述元上限時仍要全部搜到：180 個文字庫、上限 32 個檔案。"""
+        target = {"rel": f"{PROJ}/{OLD}.jsonl", "kind": "source", "path": str(self.old_path)}
+        target["text"] = str(raw_store.text_path(target["rel"]))
+        months = [{"month": str(i), "targets": [target]} for i in range(180)]
+        result = subprocess.run(
+            [str(CORE), "deep"],
+            input=json.dumps({"query": "ragflow", "months": months}).encode(),
+            capture_output=True,
+            env=raw_store.core_env(),
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32)),
+        )
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(len(events), 3 * 180)
+        self.assertEqual([e["errors"] for e in events if e["errors"]], [])
+        self.assertEqual({e["store_sessions"] for e in events}, {1})
+        self.assertEqual({e["unique"] for e in events if e["tier"] == "C"}, {1})
 
     def test_14_rank_prefers_prompts_and_final_answers(self):
         tf = notes_index.weighted_tf
