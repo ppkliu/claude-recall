@@ -16,7 +16,7 @@ Claude Code stores every session as JSON lines under `~/.claude/projects/`. Most
 
 - **Lightweight, no dependencies**: one container, Python standard library only. The program itself uses about 20 MB of memory.
 - **Distilled, not just compressed**: on the author's machine, 810 MB of raw logs became about 12 MB of plain text. It keeps your messages, mid-task interjections, answers to the assistant's questions, the assistant's replies, and one line per tool call. Tool output, images, and thinking blocks are left out of the notes.
-- **Full raw backup, split by month**: the current month keeps one `.gz` per session. On the 1st of each month, the finished months are packed into one `.tar.xz` per month, and every file is checked by SHA-256 before the `.gz` files are moved aside. The author's 806 MB of logs take 166 MB. Both formats open in Windows 11 File Explorer, and notes can be rebuilt from the backup at any time.
+- **Full raw backup, split by month**: the current month keeps one `.gz` per session. At the start of each month, the finished months are packed into one `.tar.xz` per month, and every file is checked by SHA-256 before the `.gz` files are moved aside. The author's 806 MB of logs take 166 MB. Both formats open in Windows 11 File Explorer, and notes can be rebuilt from the backup at any time.
 - **Plain-text note format**: a date line, then `Q 12:41:` and `A 12:41:`, like a personal `.txt` log.
 - **Built for copying**: copy one block, the whole thread, or open the plain-text version.
 - **Browsing**:
@@ -29,7 +29,7 @@ Claude Code stores every session as JSON lines under `~/.claude/projects/`. Most
 - **Search text store**: the Rust core keeps a filtered, zstd-compressed copy of each session's text (about 23 MB for 806 MB of logs). Deep search across all months takes about 0.1–0.4 s, against about 1.3 s for scanning the raw logs, and its first section appears in about 0.1 s. Raw view opens in about 20 ms. The store is derived data: a session whose log has changed is read from the backup until the next export rebuilds it.
 - **Secrets masked**: API keys, tokens and passwords in common formats are masked on the page, in copied text and in the plain-text view. A checkbox in the header turns it off. Files are never changed, and unusual formats can slip through.
 - **Dark mode**: follows the system setting by default, with a toggle.
-- **Runs on its own**: notes and the search index sync every hour, the full backup runs daily at 03:30, and finished months are packed on the 1st.
+- **Runs on its own**: notes and the search index sync every hour, the full backup runs daily at 03:30, and finished months are packed at the start of each month.
 - **Local and private**: the web page listens on localhost only, and your data never enters Git.
 
 ## Quick start (Docker)
@@ -122,7 +122,7 @@ Notes and backups are never deleted, even after Claude Code removes the original
 |---|---|---|
 | Notes, search index, search text store | at container start, then every hour | about 1 hour |
 | Raw backup | daily at 03:30 | about 24 hours |
-| Monthly archive | 1st of each month at 04:30 | finished months only |
+| Monthly archive | 1st–7th of each month at 04:30 | finished months only; packed months are skipped |
 | Archive check (SHA-256) | 15th of each month at 04:30 | about 1 month |
 
 The page header shows a warning when a sync is overdue or an archive fails its check.
