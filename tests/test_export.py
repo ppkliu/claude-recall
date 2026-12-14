@@ -239,6 +239,10 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(server.preview("## 標題\n\n⚙ Bash ls\n- **重點** `a_b`\n2 * 3"), "標題 重點 a_b 2 * 3")
         self.assertEqual(server.preview("⚙ Bash ls"), "⚙ Bash ls")
         self.assertEqual(server.preview(""), "")
+        for rows, want in ((["好"], " one"), (["好", "", " "], " one"), (["好", "⚙ Bash ls"], " onet"), (["a", "b"], ""),
+                           (["字" * 45], " one"), (["字" * 46], ""), (["⚙ a", "⚙ b"], " onet")):
+            self.assertEqual(server.one_line(rows), want, rows)
+        self.assertIn('<div class="b one" data-h=', page)
         self.assertEqual(len(server.preview("字" * 999)), server.PREVIEW + 1)
 
     def test_sidebar_limit_keeps_current(self):
