@@ -211,12 +211,27 @@ class ServerTest(unittest.TestCase):
         self.assertIn("2026.11.02 09:01 A:\n答 e2", self.request("GET", f"/txt?f={link}")[1])
         self.assertEqual(server.heading(block("系統", "x", "", "")), "系統:")
 
-    def test_sidebar_shows_icons(self):
-        page = self.request("GET", f"/?p={PROJ}")[1]
-        self.assertIn('id="split" role="separator"', page)
-        self.assertRegex(page, r'class="on" href="/\?p=-home-u-export" title="export（\d+ 段）"><i style="--h:\d+" aria-hidden="true">Ex</i>')
-        for folder, want in (("-home-u-a-b-docmost", ">Do<"), ("-home-u-x-", ">X<"), ("---", ">?<"), ("-home-u-<b>", ">&lt;b<")):
-            self.assertIn(want, server.project_icon(folder))
+    def test_sidebar_lists_conversation_titles(self):
+        link = quote(self.rels[0])
+        nav = self.request("GET", f"/v?f={link}&p={PROJ}")[1].split("<nav>")[1].split("</nav>")[0]
+        self.assertIn(f'<a class="on" href="/v?f={link}&p={PROJ}" aria-label="較晚的" data-t="較晚的"', nav)
+        self.assertRegex(nav, r'data-i="更新：\d{4}\.\d\d\.\d\d \d\d:\d\d\n開始：2026\.11\.02\n專案：export">')
+        self.assertRegex(nav, r'aria-hidden="true">較</i><span>較晚的</span>')
+        self.assertNotIn("<span>export", nav)
+        self.assertEqual(nav.count('class="on"'), 1)
+
+    def test_sidebar_limit_keeps_current(self):
+        items = [{"rel": f"p/2026-01-01_{i}.md", "proj": "p", "title": f"<題>{i}", "mtime": 1e9 - i} for i in range(130)]
+        nav = server.nav_html(items, current="p/2026-01-01_120-sub.md")
+        self.assertEqual(nav.count("data-t="), server.NAV_MAX + 1)
+        self.assertIn('class="on" href="/v?f=p/2026-01-01_120.md"', nav)
+        self.assertIn("更多對話（共 130 段）", nav)
+        self.assertNotIn("<題>", nav)
+        for title, want in (("VSCode 設定", ">VS<"), ("[a] b", ">A<"), ("「繼續」", ">繼<"), ("---", ">?<")):
+            self.assertIn(want, server.session_icon({"title": title, "proj": "p"}))
+        day = 86400
+        now = server.datetime(2026, 12, 14, 12).timestamp()
+        self.assertEqual([server.age_label(now - n * day, now) for n in (0, 1, 6, 7, 20)], ["今天", "昨天", "過去 7 天", "2026.12", "2026.11"])
 
     def test_markdown_view_can_be_turned_off(self):
         page = f"/v?f={quote(self.rels[0])}"
