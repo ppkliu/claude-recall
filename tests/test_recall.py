@@ -409,8 +409,8 @@ class RecallTest(unittest.TestCase):
                 pages = [get(f"/?q=zebra-sub&p={PROJ}&deep=1&m={OLD_MONTH}&t=C&o={o}") for o in (0, 1, 2)]
                 self.assertIn(f'<option value="{PROJ}" selected>', pages[0])
                 self.assertIn("查完了", pages[0])  # 新的在前
-                self.assertNotIn("子代理任務", pages[0].split("共 2 筆", 1)[1])
-                self.assertIn("子代理任務", pages[1])
+                self.assertNotIn("&line=1&", pages[0])  # 提問在第 1 行（文字同時是對話標題，所以看行號）
+                self.assertIn("&line=1&", pages[1])
                 self.assertIn("較新的", pages[1])
                 self.assertNotIn("較舊的", pages[1])
                 self.assertIn("沒有更多結果", pages[2])
@@ -504,6 +504,20 @@ class RecallTest(unittest.TestCase):
         self.assertTrue(export_chats.rotate_log(limit=10))
         self.assertFalse(log.exists())
         self.assertEqual((export_chats.OUT / "export.log.1").read_text(), "x" * 50)
+
+    def test_24_title_falls_back_to_first_prompt(self):
+        stamp = "2026-10-05T04:00:00Z"
+        path = WORK / "untitled.jsonl"
+        rows = [record("assistant", stamp, [{"type": "text", "text": "先說話"}]), record("user", stamp, "檢查\n omega  設定")]
+        path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+        _, title, parts = export_chats.convert(path)
+        self.assertEqual((title, export_chats.first_prompt(parts)), ("", "檢查 omega 設定"))
+        self.assertEqual(export_chats.first_prompt([]), "")
+
+    def test_25_unwritable_data_directory_is_reported(self):
+        with mock.patch.object(server.os, "access", return_value=False):
+            self.assertIn("資料目錄無法寫入", server.warnings({})[0])
+        self.assertEqual(server.warnings({}), [])
 
     def test_21_export_rules(self):
         stamp = "2026-10-05T04:00:00Z"
