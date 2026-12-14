@@ -40,10 +40,21 @@ def _prefixed(match):
     return prefix + short(match[0][len(prefix) :])
 
 
+def mask(text):
+    """回傳 (遮蔽後的文字, 遮蔽了幾處)。"""
+    total = 0
+    for pattern, change in (
+        (PEM, r"\1 …已遮蔽… \2"),
+        (PREFIXED, _prefixed),
+        (URL, lambda m: m[1] + "••••"),
+        (BEARER, lambda m: m[1] + short(m[2])),
+        (ASSIGN, lambda m: m[1] + short(m[2])),
+        (CUT, lambda m: m[1] + short(m[2])[1:]),
+    ):
+        text, found = pattern.subn(change, text)
+        total += found
+    return text, total
+
+
 def redact(text):
-    text = PEM.sub(r"\1 …已遮蔽… \2", text)
-    text = PREFIXED.sub(_prefixed, text)
-    text = URL.sub(lambda m: m[1] + "••••", text)
-    text = BEARER.sub(lambda m: m[1] + short(m[2]), text)
-    text = ASSIGN.sub(lambda m: m[1] + short(m[2]), text)
-    return CUT.sub(lambda m: m[1] + short(m[2])[1:], text)
+    return mask(text)[0]

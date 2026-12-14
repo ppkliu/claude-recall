@@ -14,6 +14,7 @@
 """
 
 import html
+import ipaddress
 import json
 import os
 import re
@@ -25,6 +26,7 @@ from pathlib import Path
 from time import localtime, strftime
 from urllib.parse import parse_qs, quote, urlparse
 
+import bundle
 import codex
 import mirror
 import notes_index
@@ -49,6 +51,10 @@ DEEP_WAIT = 120  # 秒；排隊超過就放棄
 PAGE = 100  # 深度搜尋每段、每個月份一次列出的筆數
 STALE_HOURS = {"md": 3, "raw": 48}  # 排程每小時、每天各一次；超過就在頁首提示
 MIRROR_STALE_HOURS = 48
+# 以其他名稱連線（例如反向代理）時要列在這裡，逗號分隔；見 host_ok
+ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
+EXPORT_BODY = 1 << 18  # 匯出表單的大小上限
+EXPORT_MAX = 500  # 一次最多合併幾段對話
 _meta = {}
 _view = threading.local()  # 每個請求一個執行緒：這次請求要不要遮蔽金鑰
 
@@ -76,6 +82,9 @@ mark{background:var(--mark);color:inherit}.hit{margin:2px 0 2px 16px;font-size:1
 header select{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-size:13px}
 .opt{font-size:13px;white-space:nowrap}.h a{font-weight:normal;font-size:12px}
 .k{font-weight:bold;color:var(--dim);font-size:13px}.k.q{color:var(--q)}.stat{font-size:13px;color:var(--dim)}
+.exp{font-size:14px;margin:6px 0;border:1px solid var(--line);background:var(--panel);border-radius:4px;padding:4px 10px}.exp summary{cursor:pointer}
+.exp form,.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 0}.exp select,.bar select,.bar input{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-size:13px}
+.exp:not([open])~.msgs .pick{display:none}.bar{position:sticky;bottom:0;background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:8px 12px;margin-top:12px}.bar[hidden]{display:none}
 .deep{display:flex;flex-direction:column}.deep h3,main>h3{margin:22px 0 4px;font-size:16px}.deep h4{margin:12px 0 2px;font-size:14px}
 """
 
@@ -106,7 +115,25 @@ label();hh();
 """
 
 # 放在頁尾：串流輸出時，頁首的按鈕要先能用，捲到第一個標記則要等內容都到了
-TAIL_JS = "const m=document.querySelector('pre mark');if(m)m.scrollIntoView({block:'center'});"
+TAIL_JS = """
+const m=document.querySelector('pre mark');if(m)m.scrollIntoView({block:'center'});
+// 對話頁：勾選訊息，送出時只帶看得到的勾選
+const X=document.getElementById('exp1');
+if(X){const picks=()=>[...document.querySelectorAll('.msgs .pick:checked')].filter(b=>b.offsetParent),n=document.getElementById('picked');
+ const show=()=>{const k=picks().length;n.textContent=k?`只匯出勾選的 ${k} 則`:'沒有勾選：匯出整段對話'};
+ addEventListener('change',show);document.getElementById('tg').addEventListener('change',()=>setTimeout(show));
+ document.getElementById('unpick').onclick=()=>{document.querySelectorAll('.msgs .pick').forEach(b=>b.checked=false);show()};
+ X.onsubmit=()=>{X.elements.pick.value=picks().map(b=>b.value).join(',')};show()}
+// 列表與搜尋結果：勾選的對話記在這個分頁，換頁或換關鍵字後仍保留
+const Y=document.getElementById('expn');
+if(Y){const load=()=>JSON.parse(sessionStorage.picked||'[]'),boxes=()=>document.querySelectorAll('main .pick[data-f]');
+ const draw=()=>{const s=load();boxes().forEach(b=>b.checked=s.includes(b.dataset.f));Y.hidden=!s.length;
+  document.getElementById('count').textContent=`已勾選 ${s.length} 段`};
+ addEventListener('change',e=>{const f=e.target.dataset&&e.target.dataset.f;if(!f)return;const s=new Set(load());
+  e.target.checked?s.add(f):s.delete(f);sessionStorage.picked=JSON.stringify([...s]);draw()});
+ document.getElementById('unpick').onclick=()=>{sessionStorage.removeItem('picked');draw()};
+ Y.onsubmit=()=>{Y.elements.f.value=load().join('\\n')};addEventListener('pageshow',draw);draw()}
+"""
 BODY = "\0body\0"
 
 
@@ -166,6 +193,15 @@ def safe_file(rel):
     if path.suffix != ".md" or not path.is_relative_to(ROOT) or not path.is_file():
         return None
     return path
+
+
+def first_stamp(path):
+    """筆記第一則訊息的時間；合併匯出時用來排序。"""
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if (match := notes_index.HEAD.match(line)) and match[2]:
+                return match[2], match[3]
+    return "", ""
 
 
 def as_text(title, blocks):
@@ -286,12 +322,12 @@ def listing(items, proj, limit):
         tag = "" if proj else f'<span class="p">{esc(project_name(item["proj"]))}</span>'
         out.append(
             f'<div class="row"><span class="dim">{stamp(item["mtime"], "%H:%M")}</span> '
-            f'{origin_tag(item["rel"])}<a href="/v?f={quote(item["rel"])}">{esc_text(item["title"])}</a>{tag}</div>'
+            f'{pick_box(item["rel"])}{origin_tag(item["rel"])}<a href="/v?f={quote(item["rel"])}">{esc_text(item["title"])}</a>{tag}</div>'
         )
     if len(shown) > limit:
         more = f"/?n={limit * 3}" + (f"&p={quote(proj)}" if proj else "")
         out.append(f'<p><a href="{more}">顯示更多（共 {len(shown)} 段）</a></p>')
-    return "\n".join(out) or "<p>還沒有匯出的對話。</p>"
+    return "\n".join([*out, export_bar()]) if out else "<p>還沒有匯出的對話。</p>"
 
 
 def marker(query):
@@ -316,7 +352,7 @@ def index_search(proj, query, month, sort):
     for item in result["sessions"]:
         out.append(
             f'<div class="row"><span class="dim">{stamp(item["mtime"], "%Y.%m.%d")}</span> '
-            f'{origin_tag(item["file"])}<a href="/v?f={quote(item["file"])}&q={quote(query)}">{esc_text(item["title"])}</a>'
+            f'{pick_box(item["file"])}{origin_tag(item["file"])}<a href="/v?f={quote(item["file"])}&q={quote(query)}">{esc_text(item["title"])}</a>'
             f'<span class="p">{esc(project_name(item["file"].split("/")[0]))} · {item["count"]} 則'
             + (f" · 分數 {item['score']:.2f}" if sort == "rank" else "")
             + "</span></div>"
@@ -326,7 +362,65 @@ def index_search(proj, query, month, sort):
             out.append(f'<div class="hit"><span class="k">{esc(hit["who"])} {esc(hit["ts"])}</span> {mark(hit["snippet"])}{link}</div>')
     if result["total_sessions"] > len(result["sessions"]):
         out.append(f"<p class='dim'>只列出前 {len(result['sessions'])} 段對話。</p>")
+    if result["sessions"]:
+        out.append(export_bar())
     return "\n".join(out)
+
+
+def pick_box(rel):
+    return f'<input type="checkbox" class="pick" data-f="{esc(rel)}" title="勾選後可合併匯出"> '
+
+
+def export_options(subagents=True):
+    """匯出表單共用的選項。"""
+    levels = "".join(f'<option value="{k}">{v}</option>' for k, v in bundle.LEVELS.items())
+    formats = "".join(f'<option value="{k}">{v}</option>' for k, v in bundle.FORMATS.items())
+    sub = '<label><input type="checkbox" name="sub" value="1"> 含子代理</label>' if subagents else ""
+    return (
+        f'<select name="level" title="重點：提問與每一輪的最後回答；一般：再加中間說明；完整：再加工具呼叫">{levels}</select>'
+        f'<select name="fmt" title="格式">{formats}</select>{sub}'
+        '<select name="mask" title="依規則遮蔽，少見的格式可能漏掉"><option value="1">遮蔽金鑰</option>'
+        '<option value="0">不遮蔽金鑰</option></select>'
+        "<button>下載</button>"
+    )
+
+
+def export_bar():
+    """列表與搜尋結果下方的合併匯出列，有勾選才顯示。"""
+    return (
+        '<form id="expn" class="bar" method="post" action="/export" hidden><input type="hidden" name="f">'
+        '<b id="count"></b><input name="title" placeholder="文件標題（可不填）" maxlength="80">'
+        f'{export_options()}<button type="button" id="unpick">清除勾選</button>'
+        '<small class="dim">依時間合併成一份文件；分享前請再檢查是否有金鑰</small></form>'
+    )
+
+
+def subagent_notes(rel):
+    """主對話筆記 rel 底下的子代理筆記。"""
+    source = raw_rel(rel)
+    if "/subagents/" in source:
+        return []
+    prefix = f"{source.removesuffix('.jsonl')}/subagents/"
+    return [n for r in raw_store.all_sessions() if r.startswith(prefix) and (n := md_for(r))]
+
+
+def host_ok(value):
+    """只接受 localhost、IP 位址與 ALLOWED_HOSTS。
+
+    惡意網站可以把自己的網域改指到 127.0.0.1（DNS 重新綁定），讓瀏覽器把本機的對話當成它的內容讀走；
+    這時 Host 一定是它的網域名稱，不會是 IP 或 localhost。
+    """
+    try:
+        name = (urlparse(f"//{value}").hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    if name == "localhost" or name in ALLOWED_HOSTS:
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
 
 
 def origin_tag(path):
@@ -535,7 +629,7 @@ def search(items, proj, query):
         hits += 1
         out.append(
             f'<div class="row"><span class="dim">{stamp(item["mtime"], "%Y.%m.%d")}</span> '
-            f'<a href="/v?f={quote(item["rel"])}&q={quote(query)}">{esc_text(item["title"])}</a>'
+            f'{pick_box(item["rel"])}<a href="/v?f={quote(item["rel"])}&q={quote(query)}">{esc_text(item["title"])}</a>'
             f'<span class="p">{esc(project_name(item["proj"]))}</span></div>'
         )
         for line in lines:
@@ -543,7 +637,7 @@ def search(items, proj, query):
         if hits >= MAX_HITS:
             out.append(f"<p class='dim'>只列出前 {MAX_HITS} 段對話。</p>")
             break
-    return f"<p>「{esc(query)}」找到 {hits} 段對話</p>" + "\n".join(out)
+    return f"<p>「{esc(query)}」找到 {hits} 段對話</p>" + "\n".join([*out, export_bar()] if out else [])
 
 
 def paths_html(path):
@@ -593,9 +687,13 @@ def view(path, query):
         f"<h2>{esc_text(title)}</h2>{parent_html(raw_rel(rel))}<p class='dim'>{esc(project_name(path.parent.name))} · "
         f"<button onclick='cpall(this)'>複製全部</button> <a href='/txt?f={quote(rel)}'>純文字</a></p>"
         + paths_html(path)
+        + '<details class="exp"><summary>匯出</summary><form id="exp1" method="post" action="/export">'
+        f'<input type="hidden" name="f" value="{esc(rel)}"><input type="hidden" name="pick">'
+        f'{export_options(bool(subagent_notes(rel)))}<button type="button" id="unpick">清除勾選</button>'
+        '<b id="picked"></b><small class="dim">勾選下方的訊息可只匯出那幾則；分享前請再檢查是否有金鑰</small></form></details>'
     )
     groups = []
-    for block in blocks:
+    for index, block in enumerate(blocks):
         if not groups or groups[-1][0] != block["date"]:
             groups.append((block["date"], []))
         rows = shown(block["text"]).split("\n")
@@ -615,7 +713,7 @@ def view(path, query):
         )
         groups[-1][1].append(
             f'<div class="b{" onlytool" if only_tool else ""}" data-h="{esc(header)}">'
-            f'<div class="h{" q" if block["who"].startswith("Q") else ""}">{esc(header)} {tags}'
+            f'<div class="h{" q" if block["who"].startswith("Q") else ""}"><input type="checkbox" class="pick" value="{index}" title="匯出這一則">{esc(header)} {tags}'
             f'<button onclick="cpb(this)">複製</button>{origin}</div><pre>{"".join(body).rstrip()}</pre></div>'
         )
     msgs = "".join(
@@ -653,7 +751,85 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             parts.close()
 
+    def refused(self):
+        """Host 不是本機時拒絕；見 host_ok。"""
+        host = self.headers.get("Host")
+        if host is None or host_ok(host):
+            return False
+        self.send(403, "不接受這個網址名稱；請用 localhost，或把名稱加到 ALLOWED_HOSTS", "text/plain")
+        return True
+
+    def do_POST(self):
+        if self.refused():
+            return None
+        origin = self.headers.get("Origin")
+        if origin is not None and urlparse(origin).netloc != self.headers.get("Host"):
+            return self.send(403, "不接受其他網站送出的表單", "text/plain")
+        if urlparse(self.path).path != "/export":
+            return self.send(404, "not found", "text/plain")
+        size = self.headers.get("Content-Length", "")
+        if not size.isdigit() or int(size) > EXPORT_BODY:
+            left = min(int(size), EXPORT_BODY * 8) if size.isdigit() else 0
+            while left > 0 and (piece := self.rfile.read(min(left, 1 << 16))):  # 先收完，瀏覽器才看得到訊息
+                left -= len(piece)
+            return self.send(413, "勾選的內容太多", "text/plain")
+        raw = self.rfile.read(int(size)).decode("utf-8", "replace")
+        return self.export({k: v[0] for k, v in parse_qs(raw).items()})
+
+    def export(self, args):
+        """表單 f：一段對話，或以換行分隔的多段對話；pick：只匯出這幾則（限單段對話）。"""
+        rels = list(dict.fromkeys(args.get("f", "").split()))
+        paths = [safe_file(rel) for rel in rels]
+        if not paths or None in paths:
+            return self.send(404, "找不到對話", "text/plain")
+        if len(paths) > EXPORT_MAX:
+            return self.send(413, f"一次最多匯出 {EXPORT_MAX} 段對話", "text/plain")
+        pick = args.get("pick", "")
+        if pick and (len(paths) > 1 or not re.fullmatch(r"\d{1,6}(,\d{1,6})*", pick)):
+            return self.send(400, "勾選的訊息格式不正確", "text/plain")
+        picked = {int(n) for n in pick.split(",")} if pick else None
+        level = args.get("level") if args.get("level") in bundle.LEVELS else "key"
+        fmt = args.get("fmt") if args.get("fmt") in bundle.FORMATS else "md"
+        groups = []
+        for path in paths:
+            subs = subagent_notes(path.relative_to(ROOT).as_posix()) if args.get("sub") == "1" else []
+            groups.append([path, *(ROOT / rel for rel in subs)])
+        many = sum(map(len, groups)) > 1
+        writer = bundle.Writer(fmt, level, args.get("mask") != "0", args.get("title", ""), many)
+        try:
+            for group in sorted(groups, key=lambda g: first_stamp(g[0])):
+                for path in group:
+                    title, blocks = parse(path)
+                    name = f"子代理：{title}" if path.stem.endswith("-sub") else title
+                    writer.add(name, project_name(path.parent.name), blocks, picked if path == paths[0] else None)
+            if not writer.toc:
+                return self.send(400, "選到的內容沒有文字可以匯出；可改選「完整」", "text/plain")
+            return self.download(writer)
+        finally:
+            writer.close()
+
+    def download(self, writer):
+        chunks = writer.chunks()
+        first = next(chunks)  # 標題在這時定案，檔名才會正確
+        kind = "markdown" if writer.fmt == "md" else "plain"
+        self.send_response(200)
+        self.send_header("Content-Type", f"text/{kind}; charset=utf-8")
+        self.send_header(
+            "Content-Disposition",
+            f"attachment; filename=\"export.{writer.fmt}\"; filename*=UTF-8''{quote(writer.filename(), safe='')}",
+        )
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(first)
+            for piece in chunks:
+                self.wfile.write(piece)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_GET(self):
+        if self.refused():
+            return None
         url = urlparse(self.path)
         args = {k: v[0] for k, v in parse_qs(url.query).items()}
         proj, query = args.get("p", ""), args.get("q", "").strip()

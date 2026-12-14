@@ -16,6 +16,7 @@ services:
       HOST_CODEX: ${CODEX_DIR:-}
       CODEX_SRC: /codex/sessions
       CODEX_ALL: ${CODEX_ALL:-}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
       HOST_DATA: ${CHAT_DATA:-${HOME}/claude-recall-data}
     volumes:
       - ${HOME}/.claude/projects:/src:ro
