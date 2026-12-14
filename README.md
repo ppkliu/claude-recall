@@ -20,8 +20,8 @@ Claude Code stores every session as JSON lines under `~/.claude/projects/`. Most
 - **Plain-text note format**: every message starts with its date and time, as in `2026.12.14 12:41 Q:` and `2026.12.14 12:42 A:`, like a personal `.txt` log.
 - **Built for copying**: copy one block, the whole thread, or open the plain-text version.
 - **Browsing**:
-  - Projects are sorted by most recent use, sessions by last activity.
-  - Drag the divider to resize the project sidebar, or collapse it to a strip of icons. The width is remembered.
+  - The sidebar lists conversation titles by last activity. Hover over one to see its full title, last update, start date and project. Use the project menu in the header to show one project only.
+  - Drag the divider to resize the sidebar, or collapse it to a strip of icons. The width is remembered.
   - Inside a session, newest messages come first by default, with a button to switch.
   - Each session shows the paths of its raw log, its notes file, and its backup, with their sync times.
   - Every message links to its place in the raw log. The server decompresses only that part when you click it, so you can see the tool output the notes leave out.
