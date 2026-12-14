@@ -94,8 +94,8 @@ button{font-size:12px;padding:1px 8px;cursor:pointer;background:var(--panel);col
 .t{color:var(--dim)}html.notools .t,html.notools .onlytool{display:none}
 mark{background:var(--mark);color:inherit}.hit{margin:2px 0 2px 16px;font-size:14px}
 .msgs,.items{display:flex;flex-direction:column}html.rev .msgs,html.rev .items{flex-direction:column-reverse}
-.paths{font-size:13px;border:1px solid var(--line);background:var(--panel);border-radius:4px;padding:6px 10px;margin:6px 0 10px}
-.paths summary{cursor:pointer}.paths div{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}.paths code{word-break:break-all}
+.paths{font-size:13px;border-bottom:1px solid var(--line);padding:6px 0;margin-bottom:4px}
+.paths div{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}.paths code{word-break:break-all}
 .warn{color:var(--q);font-size:13px}header select.proj{max-width:180px}
 header select{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-size:13px}
 .opt{font-size:13px;white-space:nowrap}.h a{font-weight:normal;font-size:12px}
@@ -762,7 +762,7 @@ def search(items, proj, query):
 
 
 def paths_html(path):
-    """原始 jsonl、精簡檔、gzip 備份三個位置與各自的修改時間；預設收合，展開與否記在瀏覽器。"""
+    """原始 jsonl、精簡檔、gzip 備份三個位置與各自的修改時間。"""
     proj, rel = path.parent.name, raw_rel(path.relative_to(ROOT).as_posix())
     source = raw_store.source_path(rel) or SRC / rel
     where = f"{HOST_SRC}/{rel}"
@@ -797,10 +797,7 @@ def paths_html(path):
             f'<button onclick="cp(this.previousElementSibling.textContent,this)">複製</button>'
             f'<small>{esc(note)}</small></div>'
         )
-    return (
-        '<details class="paths" ontoggle="localStorage.paths=this.open?1:0"><summary>檔案路徑與相關訊息</summary>'
-        f"{''.join(rows)}</details><script>document.querySelector('.paths').open=localStorage.paths==='1'</script>"
-    )
+    return f'<div class="paths">{"".join(rows)}</div>'
 
 
 def view(path, query):
@@ -810,11 +807,14 @@ def view(path, query):
     head = (
         f"<h2>{esc_text(title)}</h2>{parent_html(raw_rel(rel))}<p class='dim'>{esc(project_name(path.parent.name))} · "
         f"<button onclick='cpall(this)'>複製全部</button> <a href='/txt?f={quote(rel)}'>純文字</a></p>"
+        # 預設收合，展開與否記在瀏覽器；展開時訊息旁才有勾選框
+        + '<details class="exp info" ontoggle="localStorage.paths=this.open?1:0"><summary>檔案路徑、匯出與相關訊息</summary>'
         + paths_html(path)
-        + '<details class="exp"><summary>匯出</summary><form id="exp1" method="post" action="/export">'
+        + '<form id="exp1" method="post" action="/export"><b>匯出</b>'
         f'<input type="hidden" name="f" value="{esc(rel)}"><input type="hidden" name="pick">'
         f'{export_options(bool(subagent_notes(rel)))}<button type="button" id="unpick">清除勾選</button>'
         '<b id="picked"></b><small class="dim">勾選下方的訊息可只匯出那幾則；分享前請再檢查是否有金鑰</small></form></details>'
+        "<script>document.querySelector('.info').open=localStorage.paths==='1'</script>"
     )
     groups = []
     for index, block in enumerate(blocks):
