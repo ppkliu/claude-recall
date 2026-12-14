@@ -14,6 +14,7 @@
 - Markdown 顯示：回答排版後顯示（mdhtml），提問維持純文字；複製的仍是原文。頁首可切換，記在 cookie
 - 頁首的「同步」立即執行一次匯出；匯出可選整個專案或月份
 - 左側邊欄可拖曳分隔線調整寬度，最小收合成一排圖示
+- 對話頁預設展開最上面 20 則，其餘摺疊成時間與開頭幾句，可逐則或全部展開、摺疊
 - 深色模式、時間順序、工具呼叫顯示與否、側邊欄寬度，都記在瀏覽器 localStorage
 """
 
@@ -62,6 +63,8 @@ MIRROR_STALE_HOURS = 48
 # 以其他名稱連線（例如反向代理）時要列在這裡，逗號分隔；見 host_ok
 ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
 NAV_MAX = 100  # 側邊欄最多列出幾段對話，其餘在首頁看
+OPEN_FIRST = 20  # 對話頁預設展開幾則，其餘摺疊
+PREVIEW = 200  # 摺疊時顯示的開頭字數
 EXPORT_BODY = 1 << 18  # 匯出表單的大小上限
 EXPORT_MAX = 500  # 一次最多勾選幾段對話
 SYNC = threading.Lock()  # 同時只執行一個網頁觸發的同步
@@ -100,11 +103,15 @@ mark{background:var(--mark);color:inherit}.hit{margin:2px 0 2px 16px;font-size:1
 header select{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-size:13px}
 .opt{font-size:13px;white-space:nowrap}.h a{font-weight:normal;font-size:12px}
 .k{font-weight:bold;color:var(--dim);font-size:13px}.k.q{color:var(--q)}.stat{font-size:13px;color:var(--dim)}
-.b>.md{background:var(--panel);border:1px solid var(--line);padding:8px 12px;border-radius:4px;margin:0 0 14px}.md .t{font:13px/1.6 Consolas,"Noto Sans Mono CJK TC",monospace}pre[hidden]{display:none}
+.c>.md{background:var(--panel);border:1px solid var(--line);padding:8px 12px;border-radius:4px;margin:0 0 14px}.md .t{font:13px/1.6 Consolas,"Noto Sans Mono CJK TC",monospace}pre[hidden]{display:none}
 .lim{display:none}form:has(option[value=ai]:checked) .lim{display:inline}.lim input{width:90px}
 .exp{font-size:14px;margin:6px 0;border:1px solid var(--line);background:var(--panel);border-radius:4px;padding:4px 10px}.exp summary{cursor:pointer}
 .exp form,.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 0}.exp select,.bar select,.bar input{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-size:13px}
-.exp:not([open])~.msgs .pick{display:none}.bar{position:sticky;bottom:0;background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:8px 12px;margin-top:12px}.bar[hidden]{display:none}
+.exp:not([open])~.msgs .pick{display:none}
+.folds{position:sticky;top:var(--hh,52px);z-index:1;background:var(--bg);display:flex;gap:8px;align-items:center;padding:6px 0;font-size:13px}
+.h .fd{border:0;background:none;color:var(--dim);font-size:14px;padding:0 4px}.pv{display:none}
+.fold{border-bottom:1px solid var(--line);padding-bottom:6px;margin-bottom:6px}.fold .pv{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;cursor:pointer;color:var(--dim);font-size:14px;margin:2px 0 0 24px}
+.bar{position:sticky;bottom:0;background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:8px 12px;margin-top:12px}.bar[hidden]{display:none}
 .deep{display:flex;flex-direction:column}.deep h3,main>h3{margin:22px 0 4px;font-size:16px}.deep h4{margin:12px 0 2px;font-size:14px}
 """
 
@@ -120,7 +127,19 @@ JS = """
 const C=document.documentElement.classList;
 function label(){const o=document.getElementById('ord'),t=document.getElementById('thm'),g=document.getElementById('tg');
  if(o)o.textContent=C.contains('rev')?'↓ 最新在上':'↑ 最舊在上';t.textContent=C.contains('dark')?'☀ 淺色':'☾ 深色';g.checked=!C.contains('notools')}
-function flip(cls,key,on,off){const v=C.toggle(cls);localStorage[key]=v?on:off;label()}
+function flip(cls,key,on,off){const v=C.toggle(cls);localStorage[key]=v?on:off;label();foldFirst()}
+// 對話頁的摺疊：預設只展開畫面最上面的 FIRST 則；摺疊的內容用 until-found 隱藏，瀏覽器的頁面搜尋仍找得到並自動展開
+const FIRST=__FIRST__,msgs=()=>[...document.querySelectorAll('.msgs .b')];
+function put(b,open){const c=b.querySelector('.c'),f=b.querySelector('.fd');b.classList.toggle('fold',!open);
+ if(open)c.removeAttribute('hidden');else c.setAttribute('hidden','until-found');
+ f.textContent=open?'▾':'▸';f.title=open?'摺疊這一則':'展開這一則';f.setAttribute('aria-label',f.title);f.setAttribute('aria-expanded',open)}
+const seen=()=>msgs().filter(b=>!(C.contains('notools')&&b.classList.contains('onlytool')));
+function tally(){const t=document.getElementById('tally');if(!t)return;const s=seen();t.textContent=`共 ${s.length} 則，已展開 ${s.filter(b=>!b.classList.contains('fold')).length} 則`}
+function tog(e){const b=e.closest('.b');put(b,b.classList.contains('fold'));tally()}
+function foldAll(open){msgs().forEach(b=>put(b,open));tally()}
+function foldFirst(){const s=seen();if(C.contains('rev'))s.reverse();s.slice(0,FIRST).forEach(b=>put(b,true));tally()}
+function foldInit(){msgs().forEach(b=>put(b,[...b.querySelectorAll('mark')].some(m=>!(C.contains('notools')&&m.closest('.t')))));foldFirst();
+ addEventListener('beforematch',e=>{const b=e.target.closest('.b');if(b){put(b,true);tally()}})}
 function cp(text,btn){const ok=()=>{const o=btn.textContent;btn.textContent='已複製';setTimeout(()=>btn.textContent=o,1200)};
  if(navigator.clipboard&&isSecureContext){navigator.clipboard.writeText(text).then(ok)}
  else{const a=document.createElement('textarea');a.value=text;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove();ok()}}
@@ -167,7 +186,7 @@ function tipInit(n){const t=document.createElement('div'),h=document.createEleme
  n.addEventListener('mouseover',over);n.addEventListener('mouseleave',hide);n.addEventListener('scroll',hide);n.addEventListener('click',hide);
  n.addEventListener('focusin',e=>{if(e.target.matches(':focus-visible'))over(e)});n.addEventListener('focusout',hide)}
 label();hh();
-"""
+""".replace("__FIRST__", str(OPEN_FIRST))
 
 # 放在頁尾：串流輸出時，頁首的按鈕要先能用，捲到第一個標記則要等內容都到了
 TAIL_JS = """
@@ -800,6 +819,15 @@ def paths_html(path):
     return f'<div class="paths">{"".join(rows)}</div>'
 
 
+def preview(text):
+    """摺疊時顯示的開頭幾句：略過工具呼叫（整則都是工具呼叫時例外）與 Markdown 記號。"""
+    rows = [r for r in text.split("\n") if r.strip()]
+    rows = [r for r in rows if not r.startswith(TOOL)] or rows
+    words = " ".join(re.sub(r"^[\s#>]+|^\s*(?:[-*+]|\|[-:| ]+)\s+|\*\*|`", "", r) for r in rows[:20])
+    words = " ".join(words.split())
+    return words[:PREVIEW].rstrip() + "…" if len(words) > PREVIEW else words
+
+
 def view(path, query):
     title, blocks = parse(path)
     pattern = re.compile(re.escape(esc(query)), re.I) if query else None
@@ -841,14 +869,20 @@ def view(path, query):
         )
         groups[-1][1].append(
             f'<div class="b{" onlytool" if only_tool else ""}" data-h="{esc(header)}">'
-            f'<div class="h{" q" if block["who"].startswith("Q") else ""}"><input type="checkbox" class="pick" value="{index}" title="匯出這一則">{esc(header)} {tags}'
-            f'<button onclick="cpb(this)">複製</button>{origin}</div><pre{" hidden" if pretty else ""}>{"".join(body).rstrip()}</pre>{pretty}</div>'
+            f'<div class="h{" q" if block["who"].startswith("Q") else ""}"><button class="fd" onclick="tog(this)"></button><input type="checkbox" class="pick" value="{index}" title="匯出這一則">{esc(header)} {tags}'
+            f'<button onclick="cpb(this)">複製</button>{origin}</div>'
+            f'<div class="pv" onclick="tog(this)" title="展開這一則">{esc(preview(shown(block["text"])))}</div>'
+            f'<div class="c"><pre{" hidden" if pretty else ""}>{"".join(body).rstrip()}</pre>{pretty}</div></div>'
         )
     msgs = "".join(
         f'<section class="g"><div class="day">{day.replace("-", ".")}</div><div class="items">{"".join(items)}</div></section>'
         for day, items in groups
     )
-    return title, f'{head}<div class="msgs">{msgs}</div>'
+    folds = (
+        '<div class="folds"><button onclick="foldAll(true)">▾ 全部展開</button>'
+        '<button onclick="foldAll(false)">▸ 全部摺疊</button><span id="tally" class="dim"></span></div>'
+    )
+    return title, f'{head}{folds}<div class="msgs">{msgs}</div><script>foldInit()</script>'
 
 
 def with_subagents(paths, args):
