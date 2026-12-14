@@ -51,6 +51,7 @@
 | `server.py` | 網頁、路徑檢查、串流輸出 |
 | `codex.py` | Codex CLI 對話的位置、篩選、標題與格式轉換（第 12 節） |
 | `mirror.py` | 把備份複製到另一顆硬碟並驗證（第 13 節） |
+| `bundle.py` | 整理與匯出：選擇程度、合併多段、Markdown 排版（見 [EXPORT_PLAN.md](EXPORT_PLAN.md)） |
 | `redact.py` | 遮蔽畫面上的金鑰與密碼 |
 
 | 位置 | 內容 | 進 git |

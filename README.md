@@ -28,6 +28,7 @@ Claude Code stores every session as JSON lines under `~/.claude/projects/`. Most
 - **Deep search**: scan the raw backups for what the notes leave out, such as command output and error messages. Index results appear first, in milliseconds. Deep search then fills in three sections, in this order: thinking and summaries, tool calls, and tool output with subagents. Prompts and answers are left out of these sections because the index already lists them. Within each section, the newest hits come first. Tool calls match on parameter values only, so a parameter name such as `timeout` is not a hit. System attachments and repeated injected text are filtered out. The scanner is a small Rust program (`core/`, built inside the Docker image), with a pure-Python fallback.
 - **Search text store**: the Rust core keeps a filtered, zstd-compressed copy of each session's text (about 23 MB for 806 MB of logs). Deep search across all months takes about 0.1–0.4 s, against about 1.3 s for scanning the raw logs, and its first section appears in about 0.1 s. Raw view opens in about 20 ms. The store is derived data: a session whose log has changed is read from the backup until the next export rebuilds it.
 - **Secrets masked**: API keys, tokens and passwords in common formats are masked on the page, in copied text and in the plain-text view. A checkbox in the header turns it off. Files are never changed, and unusual formats can slip through.
+- **Organized export**: download a session as Markdown or plain text, keeping only prompts and final answers or everything. Pick single messages, or tick sessions across searches and merge them into one document with a table of contents. Secrets are masked by default.
 - **Dark mode**: follows the system setting by default, with a toggle.
 - **Runs on its own**: notes and the search index sync every hour, the full backup runs daily at 03:30, and finished months are packed at the start of each month.
 - **Local and private**: the web page listens on localhost only, and your data never enters Git.
@@ -102,6 +103,7 @@ python3 -m unittest discover -s tests
 | `CODEX_DIR` / `CODEX_TITLES` | not set | Codex CLI session directory and title list on the host (Compose) |
 | `CODEX_ALL` | not set | `1` also includes `codex exec` runs and approval reviews |
 | `MIRROR_DIR` | not set | Directory on another disk for the second copy (Compose) |
+| `ALLOWED_HOSTS` | not set | Extra host names the page may be opened with, comma separated (for a reverse proxy). `localhost` and IP addresses always work |
 | `CODEX_SRC` | `~/.codex/sessions` | Codex CLI sessions (when run without Docker; used automatically if present) |
 | `CHAT_OUT` | `~/claude-recall-data` | Output directory (when run without Docker) |
 | `DEEP_WORKERS` | `3` | Months scanned at the same time by deep search |
