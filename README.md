@@ -17,10 +17,11 @@ Claude Code stores every session as JSON lines under `~/.claude/projects/`. Most
 - **Lightweight, no dependencies**: one container, Python standard library only. The program itself uses about 20 MB of memory.
 - **Distilled, not just compressed**: on the author's machine, 810 MB of raw logs became about 12 MB of plain text. It keeps your messages, mid-task interjections, answers to the assistant's questions, the assistant's replies, and one line per tool call. Tool output, images, and thinking blocks are left out of the notes.
 - **Full raw backup, split by month**: the current month keeps one `.gz` per session. At the start of each month, the finished months are packed into one `.tar.xz` per month, and every file is checked by SHA-256 before the `.gz` files are moved aside. The author's 806 MB of logs take 166 MB. Both formats open in Windows 11 File Explorer, and notes can be rebuilt from the backup at any time.
-- **Plain-text note format**: a date line, then `Q 12:41:` and `A 12:41:`, like a personal `.txt` log.
+- **Plain-text note format**: every message starts with its date and time, as in `2026.12.14 12:41 Q:` and `2026.12.14 12:42 A:`, like a personal `.txt` log.
 - **Built for copying**: copy one block, the whole thread, or open the plain-text version.
 - **Browsing**:
   - Projects are sorted by most recent use, sessions by last activity.
+  - Drag the divider to resize the project sidebar, or collapse it to a strip of icons. The width is remembered.
   - Inside a session, newest messages come first by default, with a button to switch.
   - Each session shows the paths of its raw log, its notes file, and its backup, with their sync times.
   - Every message links to its place in the raw log. The server decompresses only that part when you click it, so you can see the tool output the notes leave out.
@@ -28,7 +29,10 @@ Claude Code stores every session as JSON lines under `~/.claude/projects/`. Most
 - **Deep search**: scan the raw backups for what the notes leave out, such as command output and error messages. Index results appear first, in milliseconds. Deep search then fills in three sections, in this order: thinking and summaries, tool calls, and tool output with subagents. Prompts and answers are left out of these sections because the index already lists them. Within each section, the newest hits come first. Tool calls match on parameter values only, so a parameter name such as `timeout` is not a hit. System attachments and repeated injected text are filtered out. The scanner is a small Rust program (`core/`, built inside the Docker image), with a pure-Python fallback.
 - **Search text store**: the Rust core keeps a filtered, zstd-compressed copy of each session's text (about 23 MB for 806 MB of logs). Deep search across all months takes about 0.1–0.4 s, against about 1.3 s for scanning the raw logs, and its first section appears in about 0.1 s. Raw view opens in about 20 ms. The store is derived data: a session whose log has changed is read from the backup until the next export rebuilds it.
 - **Secrets masked**: API keys, tokens and passwords in common formats are masked on the page, in copied text and in the plain-text view. A checkbox in the header turns it off. Files are never changed, and unusual formats can slip through.
-- **Organized export**: download a session as Markdown or plain text, keeping only prompts and final answers or everything. Pick single messages, or tick sessions across searches and merge them into one document with a table of contents. Secrets are masked by default.
+- **Organized export**: download a session, a project or a month as Markdown, plain text or a single HTML file (print it to get a PDF), keeping only prompts and final answers or everything. Pick single messages, or tick sessions across searches and merge them into one document with a table of contents. Secrets are masked by default.
+- **Export for AI summaries**: adds a summary prompt and splits long conversations into parts below a size you choose. Nothing is sent anywhere; you paste the files into the AI of your choice.
+- **Markdown view**: answers are rendered with tables, lists and code blocks. Copying still gives the original text. A checkbox in the header turns it off.
+- **Sync button**: updates notes and search right away instead of waiting for the hourly run.
 - **Dark mode**: follows the system setting by default, with a toggle.
 - **Runs on its own**: notes and the search index sync every hour, the full backup runs daily at 03:30, and finished months are packed at the start of each month.
 - **Local and private**: the web page listens on localhost only, and your data never enters Git.
