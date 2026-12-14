@@ -188,6 +188,8 @@ def sync_state():
 def warnings(state, now=None):
     """同步停擺、打包失敗或封存驗證失敗時的提示；排程失敗時沒有其他地方看得到。"""
     now, out = now or datetime.now().astimezone(), []
+    if not os.access(DATA, os.W_OK):
+        out.append(f"資料目錄無法寫入，對話不會更新：{HOST_DATA}（請確認擁有者與 UID／GID 設定相同）")
     for key, name in (("md", "精簡檔同步"), ("raw", "完整備份")):
         try:
             hours = (now - datetime.fromisoformat(state[key])).total_seconds() / 3600

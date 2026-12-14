@@ -107,16 +107,19 @@ def convert(path):
     return first, title, parts
 
 
-def codex_title(path, parts):
-    """Codex 的紀錄裡沒有標題：子代理用代理名稱，主對話用 Codex 的標題清單，都沒有時用第一句提問。"""
-    found = codex.info(path)
-    name = f"子代理 {found['name']}".rstrip() if found["root"] else codex.title(found["id"])
-    if name:
-        return name
+def first_prompt(parts):
+    """沒有標題的對話用第一句提問當標題。"""
     for head, body in zip(parts, parts[1:]):
         if head.startswith("\n## 我  "):
             return " ".join(body.split())[:60]
     return ""
+
+
+def codex_title(path):
+    """Codex 的紀錄裡沒有標題：子代理用代理名稱，主對話用 Codex 的標題清單。"""
+    found = codex.info(path)
+    name = f"子代理 {found['name']}".rstrip() if found["root"] else codex.title(found["id"])
+    return name
 
 
 def stale(source, target):
@@ -166,11 +169,11 @@ def main():
         if not parts:
             continue
         if codex.is_codex(name):
-            title = codex_title(source, parts)
+            title = codex_title(source)
         when = local_time(first)[:10] or "unknown"
         target = folder / f"{when}_{rel.stem}{sub}.md"
         target.parent.mkdir(parents=True, exist_ok=True)
-        head = f"# {title or rel.stem}\n\nsession: {rel.stem}\n"
+        head = f"# {title or first_prompt(parts) or rel.stem}\n\nsession: {rel.stem}\n"
         target.write_text(head + "\n".join(parts) + "\n", encoding="utf-8")
         same_mtime(source, target)
         written += 1
