@@ -1,12 +1,17 @@
 """整理與匯出：內容選擇、Markdown 排版、檔名、網頁的匯出表單與連線檢查。"""
 
 import http.client
+import io
+import json
+import re
+import threading
 import unittest
+import zipfile
 from urllib.parse import quote, unquote, urlencode
 
 from test_recall import server  # 先由 test_recall 設定暫存的來源與資料目錄
 import bundle
-import threading
+import raw_store
 
 PROJ = "-home-u-export"
 
@@ -19,7 +24,8 @@ def document(blocks, fmt="md", level="key", masked=True, picked=None, title="標
     writer = bundle.Writer(fmt, level, masked)
     try:
         writer.add(title, "demo", blocks, picked)
-        return b"".join(writer.chunks()).decode(), writer.filename()
+        name, _, chunks = writer.output()
+        return b"".join(chunks).decode(), name
     finally:
         writer.close()
 
@@ -85,6 +91,48 @@ class MarkdownTest(unittest.TestCase):
         self.assertLess(len(name), 80)
 
 
+class SplitTest(unittest.TestCase):
+    def test_split_keeps_every_line_and_closes_fences(self):
+        text = "開頭\n```py\n" + "\n".join(f"line {i}" for i in range(300)) + "\n```\n結尾"
+        pieces = bundle.split_body(text, 500)
+        self.assertGreater(len(pieces), 3)
+        for piece in pieces:
+            self.assertLessEqual(len(piece), 500)
+            self.assertEqual(piece.count("```") % 2, 0)
+        lines = [row for piece in pieces for row in piece.split("\n") if not row.startswith("```")]
+        self.assertEqual(lines, [row for row in text.split("\n") if not row.startswith("```")])
+        self.assertEqual("".join(bundle.split_body("長" * 2000, 500)), "長" * 2000)
+        self.assertEqual(bundle.split_body("短", 500), ["短"])
+
+    def build(self, limit, count=30):
+        writer = bundle.Writer("ai", "key", True, "主題", True, limit)
+        self.addCleanup(writer.close)
+        for number in range(2):
+            rows = [block("Q" if i % 2 == 0 else "A", f"內容{number}-{i}。" + "字" * 400) for i in range(count)]
+            writer.add(f"對話{number}", "demo", rows)
+        return writer.output()
+
+    def test_ai_export_splits_into_zip(self):
+        name, kind, chunks = self.build(6000)
+        self.assertEqual((name, kind), ("2026-10-05_主題.zip", "application/zip"))
+        with zipfile.ZipFile(io.BytesIO(b"".join(chunks))) as packed:
+            docs = [packed.read(n).decode() for n in packed.namelist()]
+            self.assertIn(f"2026-10-05_主題_1of{len(docs)}.md", packed.namelist()[0])
+        self.assertGreater(len(docs), 3)
+        for number, doc in enumerate(docs, 1):
+            self.assertLessEqual(len(doc), 6000)
+            self.assertIn("請整理成摘要", doc)
+            self.assertIn(f"第 {number} 份，共 {len(docs)} 份", doc)
+            self.assertIn("\n## ", doc)
+        self.assertEqual(sorted(re.findall(r"內容\d-\d+。", "".join(docs))), sorted(f"內容{n}-{i}。" for n in range(2) for i in range(30)))
+
+    def test_small_ai_export_is_one_file(self):
+        name, _, chunks = self.build(100_000, 4)
+        text = b"".join(chunks).decode()
+        self.assertEqual(name, "2026-10-05_主題.md")
+        self.assertNotIn("第 1 份", text)
+
+
 class ServerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -125,7 +173,7 @@ class ServerTest(unittest.TestCase):
     def test_single_session_with_picked_message(self):
         status, text, _ = self.request("POST", "/export", {"f": self.rels[0], "pick": "1", "fmt": "txt"})
         self.assertEqual(status, 200)
-        self.assertIn("A 09:01:\n答 e2", text)
+        self.assertIn("2026.11.02 09:01 A:\n答 e2", text)
         self.assertNotIn("問 e2", text)
 
     def test_pages_offer_export(self):
@@ -133,6 +181,71 @@ class ServerTest(unittest.TestCase):
         page = self.request("GET", f"/v?f={quote(self.rels[0])}")[1]
         self.assertIn('id="exp1"', page)
         self.assertIn('class="pick" value="1"', page)
+
+    def test_html_export_is_self_contained(self):
+        status, text, headers = self.request("POST", "/export", {"f": "\n".join(self.rels), "fmt": "html"})
+        self.assertEqual((status, headers["Content-Type"]), (200, "text/html; charset=utf-8"))
+        self.assertIn('<a href="#s2">2026-11-02 較晚的</a>', text)
+        self.assertIn('<h2 id="s2">2. 較晚的</h2>', text)
+        self.assertTrue(text.rstrip().endswith("</body></html>"))
+        for gone in ("<script", "<link", "src="):
+            self.assertNotIn(gone, text)
+
+    def test_whole_project_or_month(self):
+        scope = {"p": PROJ, "m": "2026-11", "level": "key"}
+        size = json.loads(self.request("GET", "/scope?" + urlencode(scope))[1])
+        self.assertEqual((size["sessions"], size["messages"]), (2, 4))
+        status, text, headers = self.request("POST", "/export", {**scope, "scope": "1"})
+        self.assertEqual(status, 200)
+        self.assertIn("2 段對話", text)
+        self.assertIn("export 2026-11 對話整理", unquote(headers["Content-Disposition"]))
+        empty = {**scope, "m": "2020-01"}
+        self.assertEqual(json.loads(self.request("GET", "/scope?" + urlencode(empty))[1])["sessions"], 0)
+        self.assertEqual(self.request("POST", "/export", {**empty, "scope": "1"})[0], 400)
+        self.assertEqual(server.in_month([block("Q", "a", "2026-10-31"), block("A", "b", "2026-11-01")], "2026-11"), {1})
+
+    def test_messages_show_date_and_time(self):
+        link = quote(self.rels[0])
+        page = self.request("GET", f"/v?f={link}")[1]
+        self.assertIn('data-h="2026.11.02 09:01 A:"', page)
+        self.assertIn("2026.11.02 09:01 A:\n答 e2", self.request("GET", f"/txt?f={link}")[1])
+        self.assertEqual(server.heading(block("系統", "x", "", "")), "系統:")
+
+    def test_sidebar_shows_icons(self):
+        page = self.request("GET", f"/?p={PROJ}")[1]
+        self.assertIn('id="split" role="separator"', page)
+        self.assertRegex(page, r'class="on" href="/\?p=-home-u-export" title="export（\d+ 段）"><i style="--h:\d+" aria-hidden="true">Ex</i>')
+        for folder, want in (("-home-u-a-b-docmost", ">Do<"), ("-home-u-x-", ">X<"), ("---", ">?<"), ("-home-u-<b>", ">&lt;b<")):
+            self.assertIn(want, server.project_icon(folder))
+
+    def test_markdown_view_can_be_turned_off(self):
+        page = f"/v?f={quote(self.rels[0])}"
+        on, off = self.request("GET", page)[1], self.request("GET", page, Cookie="md=0")[1]
+        self.assertIn('<pre hidden>答 e2</pre><div class="md"><p>答 e2</p></div>', on)
+        self.assertIn(".md table{", on)
+        self.assertIn("<pre>問 e2</pre>", on)  # 提問維持純文字
+        self.assertIn("<pre>答 e2</pre>", off)
+        self.assertNotIn('<div class="md">', off)
+
+    def test_sync_button(self):
+        source = server.SRC / PROJ / "syncsync-0000.jsonl"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        row = {"type": "user", "timestamp": "2026-11-03T04:00:00Z", "message": {"content": "剛剛說的話"}}
+        source.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+        try:
+            self.assertEqual(self.request("POST", "/sync", Origin="http://evil.example")[0], 403)
+            self.assertEqual(self.request("GET", "/sync")[0], 404)
+            status, body, _ = self.request("POST", "/sync")
+            self.assertEqual(status, 200, body)
+            self.assertGreaterEqual(json.loads(body)["changed"], 1)
+            self.assertIn("剛剛說的話", self.request("GET", f"/?p={PROJ}")[1])
+            self.assertEqual(json.loads(self.request("POST", "/sync")[1]), {"changed": 0})
+            with server.SYNC:
+                self.assertEqual(self.request("POST", "/sync")[0], 409)
+        finally:
+            source.unlink()
+            for path in (*server.ROOT.glob("*/*_syncsync-0000.md"), *raw_store.TEXT.glob("*/syncsync-0000*")):
+                path.unlink()
 
     def test_rejects_bad_requests(self):
         good = {"f": self.rels[0]}
