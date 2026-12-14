@@ -95,7 +95,7 @@ button{font-size:12px;padding:1px 8px;cursor:pointer;background:var(--panel);col
 mark{background:var(--mark);color:inherit}.hit{margin:2px 0 2px 16px;font-size:14px}
 .msgs,.items{display:flex;flex-direction:column}html.rev .msgs,html.rev .items{flex-direction:column-reverse}
 .paths{font-size:13px;border:1px solid var(--line);background:var(--panel);border-radius:4px;padding:6px 10px;margin:6px 0 10px}
-.paths div{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}.paths code{word-break:break-all}
+.paths summary{cursor:pointer}.paths div{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}.paths code{word-break:break-all}
 .warn{color:var(--q);font-size:13px}header select.proj{max-width:180px}
 header select{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-size:13px}
 .opt{font-size:13px;white-space:nowrap}.h a{font-weight:normal;font-size:12px}
@@ -762,7 +762,7 @@ def search(items, proj, query):
 
 
 def paths_html(path):
-    """原始 jsonl、精簡檔、gzip 備份三個位置與各自的修改時間。"""
+    """原始 jsonl、精簡檔、gzip 備份三個位置與各自的修改時間；預設收合，展開與否記在瀏覽器。"""
     proj, rel = path.parent.name, raw_rel(path.relative_to(ROOT).as_posix())
     source = raw_store.source_path(rel) or SRC / rel
     where = f"{HOST_SRC}/{rel}"
@@ -797,7 +797,10 @@ def paths_html(path):
             f'<button onclick="cp(this.previousElementSibling.textContent,this)">複製</button>'
             f'<small>{esc(note)}</small></div>'
         )
-    return f'<div class="paths">{"".join(rows)}</div>'
+    return (
+        '<details class="paths" ontoggle="localStorage.paths=this.open?1:0"><summary>檔案路徑與相關訊息</summary>'
+        f"{''.join(rows)}</details><script>document.querySelector('.paths').open=localStorage.paths==='1'</script>"
+    )
 
 
 def view(path, query):
