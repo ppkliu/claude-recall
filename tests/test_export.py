@@ -229,6 +229,18 @@ class ServerTest(unittest.TestCase):
         self.assertIn('<form id="exp1"', block)
         self.assertEqual(page.count("<details"), 1)
 
+    def test_messages_can_be_folded(self):
+        page = self.request("GET", f"/v?f={quote(self.rels[0])}")[1]
+        self.assertIn('title="展開這一則">答 e2</div><div class="c"><pre hidden>', page)
+        self.assertIn("全部展開", page)
+        self.assertIn("全部摺疊", page)
+        self.assertIn(f"FIRST={server.OPEN_FIRST},", page)
+        self.assertNotIn("foldInit()</script>", self.request("GET", "/")[1])
+        self.assertEqual(server.preview("## 標題\n\n⚙ Bash ls\n- **重點** `a_b`\n2 * 3"), "標題 重點 a_b 2 * 3")
+        self.assertEqual(server.preview("⚙ Bash ls"), "⚙ Bash ls")
+        self.assertEqual(server.preview(""), "")
+        self.assertEqual(len(server.preview("字" * 999)), server.PREVIEW + 1)
+
     def test_sidebar_limit_keeps_current(self):
         items = [{"rel": f"p/2026-01-01_{i}.md", "proj": "p", "title": f"<題>{i}", "mtime": 1e9 - i} for i in range(130)]
         nav = server.nav_html(items, current="p/2026-01-01_120-sub.md")
