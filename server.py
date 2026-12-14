@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """對話紀錄瀏覽器：只用標準函式庫，常駐記憶體約 20MB。
 
-- 首頁：左側專案依最近使用排序，右側對話依最後對話時間排序
+- 首頁：對話依最後對話時間排序，可依專案篩選
+- 左側邊欄：對話標題，滑鼠停留時顯示完整標題、更新時間與專案
 - 對話頁：仿 .txt 的純文字格式，預設最新訊息在上；每段與全文都有「複製」
 - 搜尋：SQLite FTS5 trigram 索引（notes_index），可依月份、專案篩選，依時間或相關度排序；
   沒有索引時退回逐檔掃描
@@ -12,8 +13,8 @@
 - 金鑰與密碼預設遮蔽（redact），包含複製與純文字版；頁首可切換，記在 cookie
 - Markdown 顯示：回答排版後顯示（mdhtml），提問維持純文字；複製的仍是原文。頁首可切換，記在 cookie
 - 頁首的「同步」立即執行一次匯出；匯出可選整個專案或月份
-- 左側專案欄可拖曳分隔線調整寬度，最小收合成一排圖示
-- 深色模式、時間順序、工具呼叫顯示與否、專案欄寬度，都記在瀏覽器 localStorage
+- 左側邊欄可拖曳分隔線調整寬度，最小收合成一排圖示
+- 深色模式、時間順序、工具呼叫顯示與否、側邊欄寬度，都記在瀏覽器 localStorage
 """
 
 import html
@@ -60,6 +61,7 @@ STALE_HOURS = {"md": 3, "raw": 48}  # 排程每小時、每天各一次；超過
 MIRROR_STALE_HOURS = 48
 # 以其他名稱連線（例如反向代理）時要列在這裡，逗號分隔；見 host_ok
 ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
+NAV_MAX = 100  # 側邊欄最多列出幾段對話，其餘在首頁看
 EXPORT_BODY = 1 << 18  # 匯出表單的大小上限
 EXPORT_MAX = 500  # 一次最多勾選幾段對話
 SYNC = threading.Lock()  # 同時只執行一個網頁觸發的同步
@@ -80,7 +82,9 @@ nav a span{flex:1;overflow:hidden;text-overflow:ellipsis}nav i{flex:none;width:2
 #fold{border:0;background:none;color:var(--dim);font-size:16px;line-height:24px;padding:0 10px;margin-bottom:4px;border-radius:6px}#fold:hover{background:var(--tag)}
 #split{flex:none;width:7px;height:calc(100vh - var(--hh,52px));position:sticky;top:var(--hh,52px);cursor:col-resize;touch-action:none;background:linear-gradient(var(--line),var(--line)) center/1px 100% no-repeat}
 #split:hover,#split:focus-visible,#split.drag{background:linear-gradient(var(--link),var(--link)) center/3px 100% no-repeat;outline:0}
-html.mini nav{width:52px;padding:12px 8px;scrollbar-width:none}html.mini nav span,html.mini nav small{display:none}html.mini #fold{padding:0;width:36px}
+html.mini nav{width:52px;padding:12px 8px;scrollbar-width:none}html.mini nav span,html.mini nav small{display:none}html.mini nav .grp{font-size:0;height:1px;padding:0;margin:6px 4px;background:var(--line)}
+.grp{font-size:12px;color:var(--dim);padding:10px 6px 2px}
+#tip{position:fixed;z-index:5;max-width:min(360px,60vw);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px;box-shadow:0 4px 16px #0004;font-size:13px;pointer-events:none;overflow-wrap:anywhere}#tip b{display:block;font-size:14px}#tip div{white-space:pre-line;color:var(--dim)}#tip[hidden]{display:none}html.mini #fold{padding:0;width:36px}
 small,.dim{color:var(--dim)}main{flex:1;padding:12px 24px;max-width:1100px;min-width:0;overflow-wrap:anywhere}
 .day{margin:18px 0 4px;font-weight:bold;color:var(--dim)}.row{padding:2px 0}.row .p{color:var(--dim);font-size:13px;margin-left:8px}
 pre{white-space:pre-wrap;word-break:break-word;margin:0 0 14px;font:14px/1.6 Consolas,"Noto Sans Mono CJK TC",monospace;background:var(--panel);border:1px solid var(--line);padding:8px 10px;border-radius:4px}
@@ -133,12 +137,12 @@ async function syncNow(btn){const old=btn.textContent;btn.disabled=true;btn.text
  try{const r=await fetch('/sync',{method:'POST'}),d=await r.json();if(r.ok&&d.changed){location.reload();return}say=r.ok?'已是最新':d.error}
  catch(e){say='同步失敗：連不到服務'}
  btn.textContent=say;setTimeout(()=>{btn.textContent=old;btn.disabled=false},2500)}
-// 左側專案欄：拖曳分隔線調整寬度，拖到很窄就收合成圖示；NAV：展開時的最小與最大寬度、低於多少收合
+// 左側邊欄：拖曳分隔線調整寬度，拖到很窄就收合成圖示；NAV：展開時的最小與最大寬度、低於多少收合
 const NAV={min:140,max:640,snap:96};
 function navInit(){const n=document.querySelector('nav'),s=document.getElementById('split'),b=document.getElementById('fold');let from=0,want=0,tick=0;
  const width=()=>parseInt(getComputedStyle(document.documentElement).getPropertyValue('--nav'))||260;
  const set=w=>document.documentElement.style.setProperty('--nav',Math.round(Math.max(NAV.min,Math.min(NAV.max,innerWidth*.6,w)))+'px');
- const draw=()=>{const m=C.contains('mini');b.textContent=m?'»':'«';b.title=m?'展開專案欄':'收合成圖示';b.setAttribute('aria-label',b.title);
+ const draw=()=>{const m=C.contains('mini');b.textContent=m?'»':'«';b.title=m?'展開側邊欄':'收合成圖示';b.setAttribute('aria-label',b.title);
   s.setAttribute('aria-valuenow',m?52:width())};
  const save=()=>{localStorage.mini=C.contains('mini')?1:0;localStorage.nav=width();draw()};
  const size=w=>{C.toggle('mini',w<NAV.snap);if(w>=NAV.snap)set(w)};
@@ -150,7 +154,18 @@ function navInit(){const n=document.querySelector('nav'),s=document.getElementBy
  s.onlostpointercapture=()=>{s.classList.remove('drag');if(tick){cancelAnimationFrame(tick);tick=0}if(!want)return;size(want);want=0;if(C.contains('mini'))set(from);save()};
  s.onkeydown=e=>{const d={ArrowLeft:-20,ArrowRight:20}[e.key],m=C.contains('mini');if(e.key==='Enter')return fold();if(!d)return;e.preventDefault();
   if(m){if(d>0)fold();return}if(width()+d<NAV.min)return fold();set(width()+d);save()};
- draw()}
+ draw();tipInit(n);
+ // 換頁後維持捲動位置；正在看的對話不在畫面內時捲過去
+ n.scrollTop=sessionStorage.navTop||0;addEventListener('pagehide',()=>sessionStorage.navTop=n.scrollTop);
+ const on=n.querySelector('a.on');if(on){const a=on.getBoundingClientRect(),r=n.getBoundingClientRect();if(a.top<r.top||a.bottom>r.bottom)n.scrollTop+=a.top-r.top-r.height/2}}
+// 側邊欄的提示卡：完整標題、更新時間、開始日期、專案
+function tipInit(n){const t=document.createElement('div'),h=document.createElement('b'),d=document.createElement('div');t.id='tip';t.hidden=true;t.append(h,d);document.body.append(t);let wait=0;
+ const hide=()=>{clearTimeout(wait);t.hidden=true};
+ const show=a=>{h.textContent=a.dataset.t;d.textContent=a.dataset.i;t.hidden=false;const r=a.getBoundingClientRect();
+  t.style.left=n.getBoundingClientRect().right+10+'px';t.style.top=Math.max(4,Math.min(r.top,innerHeight-t.offsetHeight-8))+'px'};
+ const over=e=>{const a=e.target.closest('a[data-t]');if(!a)return hide();clearTimeout(wait);if(t.hidden)wait=setTimeout(show,150,a);else show(a)};
+ n.addEventListener('mouseover',over);n.addEventListener('mouseleave',hide);n.addEventListener('scroll',hide);n.addEventListener('click',hide);
+ n.addEventListener('focusin',e=>{if(e.target.matches(':focus-visible'))over(e)});n.addEventListener('focusout',hide)}
 label();hh();
 """
 
@@ -310,7 +325,7 @@ def search_options(month, sort, deep, proj="", items=()):
         f'<option value="{esc(m)}"{" selected" if m == month else ""}>{esc(m)}</option>' for m in notes_index.months()
     )
     return (
-        f'<select name="p" title="專案" class="proj"><option value="">全部專案</option>{folders}</select>'
+        f'<select name="p" title="專案；沒有輸入關鍵字時，選了就列出該專案的對話" class="proj" onchange="if(!form.q.value.trim())form.submit()"><option value="">全部專案</option>{folders}</select>'
         f'<select name="m" title="月份"><option value="">全部月份</option>{choices}</select>'
         f'<select name="sort" title="排序"><option value="time">依時間</option>'
         f'<option value="rank"{" selected" if sort == "rank" else ""}>依相關度</option></select>'
@@ -345,34 +360,58 @@ def page(title, body, nav="", query="", proj="", order_button=False, month="", s
 <button id="thm" onclick="flip('dark','theme','dark','light')"></button>
 <small title="來源 jsonl → 精簡檔/備份的最後同步時間">{esc(synced)}</small>{alerts}</header>
 <script>{JS}</script>
-<div class="wrap"><nav><button id="fold"></button>{nav}</nav><div id="split" role="separator" aria-orientation="vertical" aria-label="專案欄寬度" aria-valuemin="52" aria-valuemax="640" tabindex="0" title="拖曳調整寬度，雙擊收合或展開"></div><script>navInit()</script><main>{body}</main></div>
+<div class="wrap"><nav><button id="fold"></button>{nav}</nav><div id="split" role="separator" aria-orientation="vertical" aria-label="側邊欄寬度" aria-valuemin="52" aria-valuemax="640" tabindex="0" title="拖曳調整寬度，雙擊收合或展開"></div><script>navInit()</script><main>{body}</main></div>
 <script>{TAIL_JS}</script></body></html>"""
 
 
-def project_icon(folder):
-    """收合後的專案圖示：名稱最後一段的前兩個字，顏色由完整名稱決定，所以固定不變。"""
-    short = re.split(r"[-_. ]+", folder.rstrip("-_. "))[-1][:2]
-    return f'<i style="--h:{zlib.crc32(folder.encode()) % 360}" aria-hidden="true">{esc(short[:1].upper() + short[1:]) or "?"}</i>'
+def session_icon(item):
+    """側邊欄的對話圖示：標題開頭的一個中文字或兩個英文字母，顏色依專案固定。"""
+    words = re.search(r"[A-Za-z0-9]{1,2}|[^\W_]", shown(item["title"]))
+    text = words[0][:1].upper() + words[0][1:] if words else "?"
+    return f'<i style="--h:{zlib.crc32(item["proj"].encode()) % 360}" aria-hidden="true">{esc(text)}</i>'
 
 
-def nav_html(items, current):
+def age_label(mtime, now=None):
+    """側邊欄的分組：今天、昨天、過去 7 天，更早的依月份。"""
+    today = datetime.fromtimestamp(now or time.time()).date()
+    day = datetime.fromtimestamp(mtime).date()
+    days = (today - day).days
+    return "今天" if days <= 0 else "昨天" if days == 1 else "過去 7 天" if days < 7 else f"{day:%Y.%m}"
+
+
+def nav_html(items, proj="", current=""):
+    """側邊欄：依最後更新排序的對話標題。proj：只列這個專案；current：正在看的對話。細節由 tipInit 在滑鼠停留時顯示。"""
+    found = [s for s in items if not proj or s["proj"] == proj]
+    keep = f"&p={quote(proj)}" if proj else ""
+    current = re.sub(r"-sub\.md$", ".md", current)
     rows = [
-        f'<a href="/" class="{"on" if not current else ""}" title="全部專案（{len(items)} 段）">'
-        f'<i class="all" aria-hidden="true">全</i><span>全部專案</span><small>{len(items)}</small></a>'
+        f'<a href="/" class="{"" if proj or current else "on"}" aria-label="全部對話">'
+        f'<i class="all" aria-hidden="true">全</i><span>全部對話</span><small>{len(items)}</small></a>'
     ]
-    for proj in projects(items):
-        on = "on" if proj["name"] == current else ""
-        name = esc(project_name(proj["name"]))
+    group = ""
+    for index, item in enumerate(found):
+        rel = item["rel"]
+        if index >= NAV_MAX and rel != current:  # 正在看的對話一定要列出
+            continue
+        if (label := age_label(item["mtime"])) != group:
+            group = label
+            rows.append(f'<div class="grp">{label}</div>')
+        title = esc_text(item["title"])
+        source = "Codex · " if origin_tag(rel) else ""
         rows.append(
-            f'<a class="{on}" href="/?p={quote(proj["name"])}" title="{name}（{proj["n"]} 段）">'
-            f'{project_icon(proj["name"])}<span>{name}</span><small>{proj["n"]} · {stamp(proj["last"], "%m/%d")}</small></a>'
+            f'<a class="{"on" if rel == current else ""}" href="/v?f={quote(rel)}{keep}" aria-label="{title}" data-t="{title}" '
+            f'data-i="更新：{stamp(item["mtime"])}\n開始：{Path(rel).name[:10].replace("-", ".")}\n專案：{source}{esc(project_name(item["proj"]))}">'
+            f"{session_icon(item)}<span>{title}</span></a>"
         )
+    if len(found) > NAV_MAX:
+        more = f"更多對話（共 {len(found)} 段）"
+        rows.append(f'<a href="/?n={len(found)}{keep}" aria-label="{more}"><i class="all" aria-hidden="true">…</i><span>{more}</span></a>')
     return "\n".join(rows)
 
 
 def listing(items, proj, limit):
     shown = [s for s in items if not proj or s["proj"] == proj]
-    out, day = [], ""
+    out, day, keep = [], "", f"&p={quote(proj)}" if proj else ""
     for item in shown[:limit]:
         if stamp(item["mtime"], "%Y.%m.%d") != day:
             day = stamp(item["mtime"], "%Y.%m.%d")
@@ -380,7 +419,7 @@ def listing(items, proj, limit):
         tag = "" if proj else f'<span class="p">{esc(project_name(item["proj"]))}</span>'
         out.append(
             f'<div class="row"><span class="dim">{stamp(item["mtime"], "%H:%M")}</span> '
-            f'{pick_box(item["rel"])}{origin_tag(item["rel"])}<a href="/v?f={quote(item["rel"])}">{esc_text(item["title"])}</a>{tag}</div>'
+            f'{pick_box(item["rel"])}{origin_tag(item["rel"])}<a href="/v?f={quote(item["rel"])}{keep}">{esc_text(item["title"])}</a>{tag}</div>'
         )
     if len(shown) > limit:
         more = f"/?n={limit * 3}" + (f"&p={quote(proj)}" if proj else "")
@@ -1021,7 +1060,7 @@ class Handler(BaseHTTPRequestHandler):
             if not raw_rel_ok(rel) or not raw_store.locate(rel)[0]:
                 return self.send(404, "not found", "text/plain")
             title, body = raw_view(rel, max(1, line), query, args.get("backup") == "1")
-            nav = nav_html(items, rel.split("/")[0])
+            nav = nav_html(items, proj, md_for(rel) or "")
             return self.send(200, page(title, body, nav, query, rel.split("/")[0], **opts))
         if url.path in ("/v", "/txt"):
             path = safe_file(args.get("f", ""))
@@ -1030,7 +1069,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/txt":
                 return self.send(200, as_text(*parse(path)), "text/plain")
             title, body = view(path, query)
-            nav = nav_html(items, path.parent.name)
+            nav = nav_html(items, proj, path.relative_to(ROOT).as_posix())
             return self.send(200, page(title, body, nav, query, path.parent.name, order_button=True, items=items))
         return self.send(404, "not found", "text/plain")
 
