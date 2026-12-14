@@ -56,7 +56,7 @@ Only these two paths are mounted, read-only. The rest of `~/.codex` holds login 
 
 ### Data directory
 
-Create the data directory yourself before the first start. If it is missing, Docker creates it as root, and the container cannot write to it.
+It is best to create the data directory yourself, so you control its permissions. If it is missing, Docker creates it as root, and the container corrects the owner on first start as long as it is empty. The page header warns when the directory is not writable; if your user ID is not 1000, set `UID` and `GID` in `.env`.
 
 ### Second copy on another disk (optional)
 
