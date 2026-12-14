@@ -141,7 +141,10 @@ function put(b,open){open=open||single(b);const c=b.querySelector('.c'),f=b.quer
  f.title=open?'摺疊這一則':'展開這一則';f.setAttribute('aria-label',f.title);f.setAttribute('aria-expanded',open)}
 const seen=()=>msgs().filter(b=>!(C.contains('notools')&&b.classList.contains('onlytool')));
 function tally(){const t=document.getElementById('tally');if(!t)return;const s=seen();t.textContent=`共 ${s.length} 則，已摺疊 ${s.filter(b=>b.classList.contains('fold')).length} 則`}
-function tog(e){const b=e.closest('.b');put(b,b.classList.contains('fold'));tally()}
+function tog(e){const b=e.closest('.b'),open=b.classList.contains('fold');put(b,open);tally();if(open)reveal(b)}
+// 展開後捲動：放得下就置中，放不下就把開頭對齊到固定列下方，從頭往下讀
+function reveal(b){const bar=document.querySelector('header').offsetHeight+document.querySelector('.folds').offsetHeight,room=innerHeight-bar,r=b.getBoundingClientRect();
+ scrollBy({top:r.top-bar-(r.height<room?(room-r.height)/2:0),behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'})}
 function foldAll(open){msgs().forEach(b=>put(b,open));tally()}
 function foldFirst(){const s=seen();if(C.contains('rev'))s.reverse();s.forEach((b,i)=>{if(i<FIRST||single(b))put(b,true)});tally()}
 function foldInit(){msgs().forEach(b=>put(b,[...b.querySelectorAll('mark')].some(m=>!(C.contains('notools')&&m.closest('.t')))));foldFirst();
