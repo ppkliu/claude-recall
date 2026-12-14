@@ -54,6 +54,11 @@ def parse(path):
     return title, out
 
 
+def heading(block):
+    """純文字與畫面上每則訊息的開頭：日期、時間、說話的人。"""
+    return " ".join(filter(None, (block["date"].replace("-", "."), block["time"], block["who"]))) + ":"
+
+
 def supported():
     """SQLite 3.34 以上才有 trigram。"""
     return sqlite3.sqlite_version_info >= (3, 34, 0)

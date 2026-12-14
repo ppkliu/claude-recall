@@ -10,6 +10,7 @@
 環境變數 CHAT_SRC / CHAT_OUT / CODEX_SRC 可改來源與輸出位置（容器內使用）。
 """
 
+import fcntl
 import gzip
 import json
 import os
@@ -142,6 +143,14 @@ def rotate_log(limit=LOG_LIMIT):
 
 
 def main():
+    """同時只有一個在執行：排程與網頁的「同步」撞在一起時，後到的等前一個完成。"""
+    OUT.mkdir(parents=True, exist_ok=True)
+    with open(OUT / "export.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run()
+
+
+def run():
     rotate_log()
     raw = "--raw" in sys.argv
     rebuild = "--rebuild" in sys.argv
@@ -174,8 +183,10 @@ def main():
         target = folder / f"{when}_{rel.stem}{sub}.md"
         target.parent.mkdir(parents=True, exist_ok=True)
         head = f"# {title or first_prompt(parts) or rel.stem}\n\nsession: {rel.stem}\n"
-        target.write_text(head + "\n".join(parts) + "\n", encoding="utf-8")
-        same_mtime(source, target)
+        tmp = target.with_suffix(".tmp")  # 完成才換上，瀏覽中的頁面不會讀到寫一半的檔案
+        tmp.write_text(head + "\n".join(parts) + "\n", encoding="utf-8")
+        same_mtime(source, tmp)
+        tmp.replace(target)
         written += 1
     # 索引由已匯出的檔案重建，來源被清掉的舊對話仍會保留在清單中
     rows = []

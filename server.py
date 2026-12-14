@@ -10,7 +10,10 @@
   沒有核心時退回 Python 行程
 - 原始內容：每則訊息可連到原始紀錄的那一行，從文字庫（或備份）只讀出附近的記錄
 - 金鑰與密碼預設遮蔽（redact），包含複製與純文字版；頁首可切換，記在 cookie
-- 深色模式、時間順序、工具呼叫顯示與否，都記在瀏覽器 localStorage
+- Markdown 顯示：回答排版後顯示（mdhtml），提問維持純文字；複製的仍是原文。頁首可切換，記在 cookie
+- 頁首的「同步」立即執行一次匯出；匯出可選整個專案或月份
+- 左側專案欄可拖曳分隔線調整寬度，最小收合成一排圖示
+- 深色模式、時間順序、工具呼叫顯示與否、專案欄寬度，都記在瀏覽器 localStorage
 """
 
 import html
@@ -18,8 +21,11 @@ import ipaddress
 import json
 import os
 import re
+import subprocess
+import sys
 import threading
 import time
+import zlib
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,10 +34,11 @@ from urllib.parse import parse_qs, quote, urlparse
 
 import bundle
 import codex
+import mdhtml
 import mirror
 import notes_index
 import raw_store
-from notes_index import PASTE, parse
+from notes_index import PASTE, heading, parse
 from redact import redact
 
 DATA = Path(os.environ.get("CHAT_OUT", Path.home() / "claude-recall-data")).resolve()
@@ -54,20 +61,27 @@ MIRROR_STALE_HOURS = 48
 # 以其他名稱連線（例如反向代理）時要列在這裡，逗號分隔；見 host_ok
 ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
 EXPORT_BODY = 1 << 18  # 匯出表單的大小上限
-EXPORT_MAX = 500  # 一次最多合併幾段對話
+EXPORT_MAX = 500  # 一次最多勾選幾段對話
+SYNC = threading.Lock()  # 同時只執行一個網頁觸發的同步
+SYNC_WAIT = 300  # 秒
 _meta = {}
 _view = threading.local()  # 每個請求一個執行緒：這次請求要不要遮蔽金鑰
 
 CSS = """
-:root{--bg:#fafaf7;--fg:#222;--panel:#fff;--line:#e4e4e4;--dim:#888;--link:#1a5fb4;--on:#e3ecfa;--q:#a03;--mark:#ffe066;--tag:#eef2f7}
-html.dark{--bg:#17181a;--fg:#d8d8d8;--panel:#202226;--line:#33363b;--dim:#8a8f98;--link:#7fb0ff;--on:#2a3550;--q:#ff8a9a;--mark:#7a6400;--tag:#2c3038}
+:root{--bg:#fafaf7;--fg:#222;--panel:#fff;--line:#e4e4e4;--dim:#888;--link:#1a5fb4;--on:#e3ecfa;--q:#a03;--mark:#ffe066;--tag:#eef2f7;--code:#f4f4f1}
+html.dark{--bg:#17181a;--fg:#d8d8d8;--panel:#202226;--line:#33363b;--dim:#8a8f98;--link:#7fb0ff;--on:#2a3550;--q:#ff8a9a;--mark:#7a6400;--tag:#2c3038;--code:#2a2d32}
 body{margin:0;font:15px/1.6 "Microsoft JhengHei","Noto Sans CJK TC",sans-serif;color:var(--fg);background:var(--bg)}
 a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
 header{position:sticky;top:0;background:var(--panel);border-bottom:1px solid var(--line);padding:8px 16px;display:flex;gap:10px;align-items:center;z-index:2;flex-wrap:wrap}
 header form{flex:1 1 560px;display:flex;gap:6px;min-width:240px;flex-wrap:wrap;align-items:center}header button{white-space:nowrap}header input[type=search]{flex:1 1 180px;min-width:120px;padding:5px 8px;font-size:15px;background:var(--bg);color:var(--fg);border:1px solid var(--line)}
-.wrap{display:flex}nav{width:260px;flex:none;padding:12px;border-right:1px solid var(--line);font-size:14px;height:calc(100vh - var(--hh,52px));overflow:auto;position:sticky;top:var(--hh,52px);box-sizing:border-box}
-nav a{display:block;padding:2px 6px;border-radius:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}nav a.on{background:var(--on)}
-small,.dim{color:var(--dim)}main{flex:1;padding:12px 24px;max-width:1100px;min-width:0}
+.wrap{display:flex}nav{width:var(--nav,260px);max-width:60vw;flex:none;padding:12px;font-size:14px;height:calc(100vh - var(--hh,52px));overflow:auto;position:sticky;top:var(--hh,52px);box-sizing:border-box}
+nav a{display:flex;gap:8px;align-items:center;padding:3px 6px;border-radius:6px;white-space:nowrap}nav a:hover{background:var(--tag);text-decoration:none}nav a.on{background:var(--on)}
+nav a span{flex:1;overflow:hidden;text-overflow:ellipsis}nav i{flex:none;width:24px;height:24px;border-radius:6px;font:bold 12px/24px sans-serif;text-align:center;color:#fff;background:hsl(var(--h) 45% 42%)}nav i.all{background:var(--dim)}
+#fold{border:0;background:none;color:var(--dim);font-size:16px;line-height:24px;padding:0 10px;margin-bottom:4px;border-radius:6px}#fold:hover{background:var(--tag)}
+#split{flex:none;width:7px;height:calc(100vh - var(--hh,52px));position:sticky;top:var(--hh,52px);cursor:col-resize;touch-action:none;background:linear-gradient(var(--line),var(--line)) center/1px 100% no-repeat}
+#split:hover,#split:focus-visible,#split.drag{background:linear-gradient(var(--link),var(--link)) center/3px 100% no-repeat;outline:0}
+html.mini nav{width:52px;padding:12px 8px;scrollbar-width:none}html.mini nav span,html.mini nav small{display:none}html.mini #fold{padding:0;width:36px}
+small,.dim{color:var(--dim)}main{flex:1;padding:12px 24px;max-width:1100px;min-width:0;overflow-wrap:anywhere}
 .day{margin:18px 0 4px;font-weight:bold;color:var(--dim)}.row{padding:2px 0}.row .p{color:var(--dim);font-size:13px;margin-left:8px}
 pre{white-space:pre-wrap;word-break:break-word;margin:0 0 14px;font:14px/1.6 Consolas,"Noto Sans Mono CJK TC",monospace;background:var(--panel);border:1px solid var(--line);padding:8px 10px;border-radius:4px}
 .h{font-weight:bold;margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.h.q{color:var(--q)}
@@ -82,6 +96,8 @@ mark{background:var(--mark);color:inherit}.hit{margin:2px 0 2px 16px;font-size:1
 header select{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-size:13px}
 .opt{font-size:13px;white-space:nowrap}.h a{font-weight:normal;font-size:12px}
 .k{font-weight:bold;color:var(--dim);font-size:13px}.k.q{color:var(--q)}.stat{font-size:13px;color:var(--dim)}
+.b>.md{background:var(--panel);border:1px solid var(--line);padding:8px 12px;border-radius:4px;margin:0 0 14px}.md .t{font:13px/1.6 Consolas,"Noto Sans Mono CJK TC",monospace}pre[hidden]{display:none}
+.lim{display:none}form:has(option[value=ai]:checked) .lim{display:inline}.lim input{width:90px}
 .exp{font-size:14px;margin:6px 0;border:1px solid var(--line);background:var(--panel);border-radius:4px;padding:4px 10px}.exp summary{cursor:pointer}
 .exp form,.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 0}.exp select,.bar select,.bar input{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-size:13px}
 .exp:not([open])~.msgs .pick{display:none}.bar{position:sticky;bottom:0;background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:8px 12px;margin-top:12px}.bar[hidden]{display:none}
@@ -92,7 +108,8 @@ header select{background:var(--bg);color:var(--fg);border:1px solid var(--line);
 PREFS = """
 (()=>{const c=document.documentElement.classList,s=localStorage;
  c.toggle('dark',s.theme?s.theme==='dark':matchMedia('(prefers-color-scheme: dark)').matches);
- c.toggle('rev',s.order!=='asc');c.toggle('notools',s.tools!=='1')})()
+ c.toggle('rev',s.order!=='asc');c.toggle('notools',s.tools!=='1');
+ c.toggle('mini',s.mini==='1');if(+s.nav)document.documentElement.style.setProperty('--nav',s.nav+'px')})()
 """
 
 JS = """
@@ -103,20 +120,43 @@ function flip(cls,key,on,off){const v=C.toggle(cls);localStorage[key]=v?on:off;l
 function cp(text,btn){const ok=()=>{const o=btn.textContent;btn.textContent='已複製';setTimeout(()=>btn.textContent=o,1200)};
  if(navigator.clipboard&&isSecureContext){navigator.clipboard.writeText(text).then(ok)}
  else{const a=document.createElement('textarea');a.value=text;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove();ok()}}
-function cpb(btn){const b=btn.closest('.b');cp(b.dataset.h+'\\n'+b.querySelector('pre').innerText.trim(),btn)}
+function src(b){const p=b.querySelector('pre').cloneNode(true);if(C.contains('notools'))p.querySelectorAll('.t').forEach(t=>t.remove());return p.textContent.trim()}
+function cpb(btn){const b=btn.closest('.b');cp(b.dataset.h+'\\n'+src(b),btn)}
 function cpall(btn){const rev=C.contains('rev'),out=[];let gs=[...document.querySelectorAll('.g')];if(rev)gs.reverse();
  for(const g of gs){let bs=[...g.querySelectorAll('.b')].filter(b=>b.offsetParent);if(!bs.length)continue;if(rev)bs.reverse();
-  out.push(g.querySelector('.day').textContent);for(const b of bs)out.push(b.dataset.h,b.querySelector('pre').innerText.trim()+'\\n')}
+  out.push(g.querySelector('.day').textContent);for(const b of bs)out.push(b.dataset.h,src(b)+'\\n')}
  cp(out.join('\\n'),btn)}
 const hh=()=>document.documentElement.style.setProperty('--hh',document.querySelector('header').offsetHeight+'px');
 addEventListener('resize',hh);
-function mask(on){document.cookie='mask='+(on?1:0)+';path=/;max-age=31536000;samesite=strict';location.reload()}
+function pref(name,on){document.cookie=name+'='+(on?1:0)+';path=/;max-age=31536000;samesite=strict';location.reload()}
+async function syncNow(btn){const old=btn.textContent;btn.disabled=true;btn.textContent='同步中…';let say;
+ try{const r=await fetch('/sync',{method:'POST'}),d=await r.json();if(r.ok&&d.changed){location.reload();return}say=r.ok?'已是最新':d.error}
+ catch(e){say='同步失敗：連不到服務'}
+ btn.textContent=say;setTimeout(()=>{btn.textContent=old;btn.disabled=false},2500)}
+// 左側專案欄：拖曳分隔線調整寬度，拖到很窄就收合成圖示；NAV：展開時的最小與最大寬度、低於多少收合
+const NAV={min:140,max:640,snap:96};
+function navInit(){const n=document.querySelector('nav'),s=document.getElementById('split'),b=document.getElementById('fold');let from=0,want=0,tick=0;
+ const width=()=>parseInt(getComputedStyle(document.documentElement).getPropertyValue('--nav'))||260;
+ const set=w=>document.documentElement.style.setProperty('--nav',Math.round(Math.max(NAV.min,Math.min(NAV.max,innerWidth*.6,w)))+'px');
+ const draw=()=>{const m=C.contains('mini');b.textContent=m?'»':'«';b.title=m?'展開專案欄':'收合成圖示';b.setAttribute('aria-label',b.title);
+  s.setAttribute('aria-valuenow',m?52:width())};
+ const save=()=>{localStorage.mini=C.contains('mini')?1:0;localStorage.nav=width();draw()};
+ const size=w=>{C.toggle('mini',w<NAV.snap);if(w>=NAV.snap)set(w)};
+ const fold=()=>{C.toggle('mini');save()};
+ b.onclick=s.ondblclick=fold;
+ s.onpointerdown=e=>{if(e.button)return;e.preventDefault();s.focus({preventScroll:true});s.setPointerCapture(e.pointerId);s.classList.add('drag');from=width();want=0};
+ s.onpointermove=e=>{if(!s.classList.contains('drag'))return;want=e.clientX-n.getBoundingClientRect().left;
+  if(!tick)tick=requestAnimationFrame(()=>{tick=0;if(want)size(want)})};
+ s.onlostpointercapture=()=>{s.classList.remove('drag');if(tick){cancelAnimationFrame(tick);tick=0}if(!want)return;size(want);want=0;if(C.contains('mini'))set(from);save()};
+ s.onkeydown=e=>{const d={ArrowLeft:-20,ArrowRight:20}[e.key],m=C.contains('mini');if(e.key==='Enter')return fold();if(!d)return;e.preventDefault();
+  if(m){if(d>0)fold();return}if(width()+d<NAV.min)return fold();set(width()+d);save()};
+ draw()}
 label();hh();
 """
 
 # 放在頁尾：串流輸出時，頁首的按鈕要先能用，捲到第一個標記則要等內容都到了
 TAIL_JS = """
-const m=document.querySelector('pre mark');if(m)m.scrollIntoView({block:'center'});
+const m=[...document.querySelectorAll('.b mark')].filter(e=>e.offsetParent).map(e=>[e.getBoundingClientRect().top,e]).sort((a,b)=>a[0]-b[0]).map(e=>e[1])[0];if(m)m.scrollIntoView({block:'center'});
 // 對話頁：勾選訊息，送出時只帶看得到的勾選
 const X=document.getElementById('exp1');
 if(X){const picks=()=>[...document.querySelectorAll('.msgs .pick:checked')].filter(b=>b.offsetParent),n=document.getElementById('picked');
@@ -124,6 +164,13 @@ if(X){const picks=()=>[...document.querySelectorAll('.msgs .pick:checked')].filt
  addEventListener('change',show);document.getElementById('tg').addEventListener('change',()=>setTimeout(show));
  document.getElementById('unpick').onclick=()=>{document.querySelectorAll('.msgs .pick').forEach(b=>b.checked=false);show()};
  X.onsubmit=()=>{X.elements.pick.value=picks().map(b=>b.value).join(',')};show()}
+// 匯出整個專案或月份：選項改變時顯示份量
+const R=document.getElementById('rng');
+if(R){const f=document.getElementById('expr'),n=document.getElementById('size');let turn=0;
+ const size=async()=>{if(!R.open)return;const me=++turn;n.textContent='計算中…';const q=new URLSearchParams(new FormData(f));
+  try{const d=await(await fetch('/scope?'+q)).json();if(me===turn)n.textContent=d.sessions?`${d.sessions} 段對話、${d.messages} 則訊息、約 ${d.chars.toLocaleString()} 字`:'沒有符合的對話'}
+  catch(e){if(me===turn)n.textContent=''}};
+ R.ontoggle=size;f.onchange=size}
 // 列表與搜尋結果：勾選的對話記在這個分頁，換頁或換關鍵字後仍保留
 const Y=document.getElementById('expn');
 if(Y){const load=()=>JSON.parse(sessionStorage.picked||'[]'),boxes=()=>document.querySelectorAll('main .pick[data-f]');
@@ -210,7 +257,7 @@ def as_text(title, blocks):
         if block["date"] != day:
             day = block["date"]
             lines += ["", day.replace("-", ".")]
-        lines += [f"{block['who']} {block['time']}:", shown(block["text"]), ""]
+        lines += [heading(block), shown(block["text"]), ""]
     return "\n".join(lines)
 
 
@@ -284,30 +331,41 @@ def page(title, body, nav="", query="", proj="", order_button=False, month="", s
         if value
     )
     alerts = "".join(f'<b class="warn">⚠ {esc(text)}</b>' for text in warnings(state))
-    masked = getattr(_view, "mask", True)
+    masked, pretty = getattr(_view, "mask", True), getattr(_view, "md", True)
     return f"""<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc_text(title)}</title>
-<style>{CSS}</style><script>{PREFS}</script></head><body>
+<style>{CSS}{mdhtml.CSS}</style><script>{PREFS}</script></head><body>
 <header><a href="/"><b>對話紀錄</b></a><form action="/">
 <input type="search" name="q" value="{esc(query)}" placeholder="搜尋{scope}對話…">
 {search_options(month, sort, deep, proj, items)}<button>搜尋</button></form>{order}
 <label><input type="checkbox" id="tg" onchange="flip('notools','tools','','1')"> 工具呼叫</label>
-<label title="API key、token、密碼等以 … 取代，複製的內容也一樣；不影響檔案"><input type="checkbox" onchange="mask(this.checked)"{" checked" if masked else ""}> 遮蔽金鑰</label>
+<label title="API key、token、密碼等以 … 取代，複製的內容也一樣；不影響檔案"><input type="checkbox" onchange="pref('mask',this.checked)"{" checked" if masked else ""}> 遮蔽金鑰</label>
+<label title="回答依 Markdown 排版；提問維持原樣，複製的內容仍是原文"><input type="checkbox" onchange="pref('md',this.checked)"{" checked" if pretty else ""}> Markdown</label>
+<button id="sync" onclick="syncNow(this)" title="立即更新筆記與搜尋（平常每小時自動更新一次）">↻ 同步</button>
 <button id="thm" onclick="flip('dark','theme','dark','light')"></button>
 <small title="來源 jsonl → 精簡檔/備份的最後同步時間">{esc(synced)}</small>{alerts}</header>
 <script>{JS}</script>
-<div class="wrap"><nav>{nav}</nav><main>{body}</main></div>
+<div class="wrap"><nav><button id="fold"></button>{nav}</nav><div id="split" role="separator" aria-orientation="vertical" aria-label="專案欄寬度" aria-valuemin="52" aria-valuemax="640" tabindex="0" title="拖曳調整寬度，雙擊收合或展開"></div><script>navInit()</script><main>{body}</main></div>
 <script>{TAIL_JS}</script></body></html>"""
 
 
+def project_icon(folder):
+    """收合後的專案圖示：名稱最後一段的前兩個字，顏色由完整名稱決定，所以固定不變。"""
+    short = re.split(r"[-_. ]+", folder.rstrip("-_. "))[-1][:2]
+    return f'<i style="--h:{zlib.crc32(folder.encode()) % 360}" aria-hidden="true">{esc(short[:1].upper() + short[1:]) or "?"}</i>'
+
+
 def nav_html(items, current):
-    rows = [f'<a href="/" class="{"on" if not current else ""}">全部專案 <small>{len(items)}</small></a>']
+    rows = [
+        f'<a href="/" class="{"on" if not current else ""}" title="全部專案（{len(items)} 段）">'
+        f'<i class="all" aria-hidden="true">全</i><span>全部專案</span><small>{len(items)}</small></a>'
+    ]
     for proj in projects(items):
         on = "on" if proj["name"] == current else ""
         name = esc(project_name(proj["name"]))
         rows.append(
-            f'<a class="{on}" href="/?p={quote(proj["name"])}" title="{name}">'
-            f'{name} <small>{proj["n"]} · {stamp(proj["last"], "%m/%d")}</small></a>'
+            f'<a class="{on}" href="/?p={quote(proj["name"])}" title="{name}（{proj["n"]} 段）">'
+            f'{project_icon(proj["name"])}<span>{name}</span><small>{proj["n"]} · {stamp(proj["last"], "%m/%d")}</small></a>'
         )
     return "\n".join(rows)
 
@@ -327,7 +385,7 @@ def listing(items, proj, limit):
     if len(shown) > limit:
         more = f"/?n={limit * 3}" + (f"&p={quote(proj)}" if proj else "")
         out.append(f'<p><a href="{more}">顯示更多（共 {len(shown)} 段）</a></p>')
-    return "\n".join([*out, export_bar()]) if out else "<p>還沒有匯出的對話。</p>"
+    return "\n".join([range_form(items, proj), *out, export_bar()]) if out else "<p>還沒有匯出的對話。</p>"
 
 
 def marker(query):
@@ -381,6 +439,8 @@ def export_options(subagents=True):
         f'<select name="fmt" title="格式">{formats}</select>{sub}'
         '<select name="mask" title="依規則遮蔽，少見的格式可能漏掉"><option value="1">遮蔽金鑰</option>'
         '<option value="0">不遮蔽金鑰</option></select>'
+        '<label class="lim" title="超過時在訊息之間切開，打包成 zip">每份最多 '
+        f'<input type="number" name="limit" value="{bundle.AI_LIMIT}" min="{bundle.AI_MIN}" max="{bundle.AI_MAX}" step="1000"> 字</label>'
         "<button>下載</button>"
     )
 
@@ -392,6 +452,28 @@ def export_bar():
         '<b id="count"></b><input name="title" placeholder="文件標題（可不填）" maxlength="80">'
         f'{export_options()}<button type="button" id="unpick">清除勾選</button>'
         '<small class="dim">依時間合併成一份文件；分享前請再檢查是否有金鑰</small></form>'
+    )
+
+
+def span(item):
+    """一段對話涵蓋的月份範圍（開始、最後更新）。"""
+    return Path(item["rel"]).name[:7], stamp(item["mtime"], "%Y-%m")
+
+
+def range_form(items, proj):
+    """列表上方：匯出整個專案或月份；先顯示份量再下載。"""
+    names = "".join(
+        f'<option value="{esc(p["name"])}"{" selected" if p["name"] == proj else ""}>{esc(project_name(p["name"]))}</option>'
+        for p in projects(items)
+    )
+    found = sorted({m for item in items for m in span(item) if re.fullmatch(r"\d{4}-\d\d", m)}, reverse=True)
+    months = "".join(f'<option value="{m}">{m}</option>' for m in found)
+    return (
+        '<details class="exp" id="rng"><summary>匯出整個專案或月份</summary><form id="expr" method="post" action="/export">'
+        '<input type="hidden" name="scope" value="1">'
+        f'<select name="p" title="專案"><option value="">全部專案</option>{names}</select>'
+        f'<select name="m" title="只匯出這個月的訊息"><option value="">全部月份</option>{months}</select>'
+        f'{export_options()}<b id="size"></b><small class="dim">分享前請再檢查是否有金鑰</small></form></details>'
     )
 
 
@@ -704,7 +786,11 @@ def view(path, query):
             if pattern:
                 text = pattern.sub(lambda m: f"<mark>{m[0]}</mark>", text)
             body.append(f'<span class="t">{text}\n</span>' if row.startswith(TOOL) else text + "\n")
-        header = f"{block['who']} {block['time']}:"
+        pretty = ""
+        if getattr(_view, "md", True) and block["who"] == "A":  # 排版後的內容另外放一份，原文留給複製用
+            pretty = mdhtml.message(shown(block["text"]), TOOL)
+            pretty = f'<div class="md">{mdhtml.highlight(pretty, pattern) if pattern else pretty}</div>'
+        header = heading(block)
         tags = "".join(f'<span class="tag" title="貼上內容的 id">貼上 #{esc(t)}</span>' for t in block["tags"])
         origin = (
             f'<a href="{raw_link(rel, block["line"])}" title="原始紀錄第 {block["line"]} 行：含工具輸出等完整內容">原始</a>'
@@ -714,13 +800,73 @@ def view(path, query):
         groups[-1][1].append(
             f'<div class="b{" onlytool" if only_tool else ""}" data-h="{esc(header)}">'
             f'<div class="h{" q" if block["who"].startswith("Q") else ""}"><input type="checkbox" class="pick" value="{index}" title="匯出這一則">{esc(header)} {tags}'
-            f'<button onclick="cpb(this)">複製</button>{origin}</div><pre>{"".join(body).rstrip()}</pre></div>'
+            f'<button onclick="cpb(this)">複製</button>{origin}</div><pre{" hidden" if pretty else ""}>{"".join(body).rstrip()}</pre>{pretty}</div>'
         )
     msgs = "".join(
         f'<section class="g"><div class="day">{day.replace("-", ".")}</div><div class="items">{"".join(items)}</div></section>'
         for day, items in groups
     )
     return title, f'{head}<div class="msgs">{msgs}</div>'
+
+
+def with_subagents(paths, args):
+    """依第一則訊息的時間排序；args 的 sub=1 時，每段主對話後面接它的子代理。"""
+    out = []
+    for path in sorted(paths, key=first_stamp):
+        out.append(path)
+        if args.get("sub") == "1":
+            out += [ROOT / rel for rel in subagent_notes(path.relative_to(ROOT).as_posix())]
+    return list(dict.fromkeys(out))
+
+
+def scope_groups(args):
+    """整個專案（p）或月份（m）的筆記；月份先用對話的起訖篩一次，實際的訊息由 in_month 決定。"""
+    proj, month = args.get("p", ""), args.get("m", "")
+    rows = [i for i in sessions() if not proj or i["proj"] == proj]
+    if month:
+        rows = [i for i in rows if span(i)[0] <= month <= span(i)[1]]
+    return with_subagents([ROOT / i["rel"] for i in rows], args)
+
+
+def in_month(blocks, month):
+    """只留指定月份的訊息；沒有指定時是 None（全部）。"""
+    return {n for n, b in enumerate(blocks) if b["date"][:7] == month} if month else None
+
+
+def scope_size(args):
+    level = args.get("level") if args.get("level") in bundle.LEVELS else "key"
+    total = {"sessions": 0, "messages": 0, "chars": 0}
+    for path in scope_groups(args):
+        blocks = parse(path)[1]
+        if rows := bundle.select(blocks, level, in_month(blocks, args.get("m", ""))):
+            total["sessions"] += 1
+            total["messages"] += len(rows)
+            total["chars"] += sum(len(b["text"]) for b in rows)
+    return total
+
+
+def sync_now():
+    """立即執行一次匯出（與每小時的排程相同），回傳 (狀態碼, 結果)。用另一個行程，記憶體用完就歸還。"""
+    if not SYNC.acquire(blocking=False):
+        return 409, {"error": "正在同步，請稍候"}
+    try:
+        done = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().with_name("export_chats.py"))],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SYNC_WAIT,
+        )
+    except subprocess.TimeoutExpired:
+        return 504, {"error": "同步逾時，請查看 export.log"}
+    finally:
+        SYNC.release()
+    try:
+        with (DATA / "export.log").open("a", encoding="utf-8") as log:
+            log.write(done.stdout + done.stderr)
+    except OSError:
+        pass
+    match = re.search(r"更新 (\d+) 個檔案", done.stdout)
+    if done.returncode or not match:
+        return 500, {"error": "同步失敗，請查看 export.log"}
+    return 200, {"changed": int(match[1])}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -765,63 +911,66 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin is not None and urlparse(origin).netloc != self.headers.get("Host"):
             return self.send(403, "不接受其他網站送出的表單", "text/plain")
-        if urlparse(self.path).path != "/export":
+        path = urlparse(self.path).path
+        if path not in ("/export", "/sync"):
             return self.send(404, "not found", "text/plain")
-        size = self.headers.get("Content-Length", "")
+        size = self.headers.get("Content-Length") or "0"
         if not size.isdigit() or int(size) > EXPORT_BODY:
             left = min(int(size), EXPORT_BODY * 8) if size.isdigit() else 0
             while left > 0 and (piece := self.rfile.read(min(left, 1 << 16))):  # 先收完，瀏覽器才看得到訊息
                 left -= len(piece)
             return self.send(413, "勾選的內容太多", "text/plain")
         raw = self.rfile.read(int(size)).decode("utf-8", "replace")
+        if path == "/sync":
+            code, result = sync_now()
+            return self.send(code, json.dumps(result, ensure_ascii=False), "application/json")
         return self.export({k: v[0] for k, v in parse_qs(raw).items()})
 
     def export(self, args):
-        """表單 f：一段對話，或以換行分隔的多段對話；pick：只匯出這幾則（限單段對話）。"""
-        rels = list(dict.fromkeys(args.get("f", "").split()))
-        paths = [safe_file(rel) for rel in rels]
-        if not paths or None in paths:
-            return self.send(404, "找不到對話", "text/plain")
-        if len(paths) > EXPORT_MAX:
-            return self.send(413, f"一次最多匯出 {EXPORT_MAX} 段對話", "text/plain")
-        pick = args.get("pick", "")
-        if pick and (len(paths) > 1 or not re.fullmatch(r"\d{1,6}(,\d{1,6})*", pick)):
-            return self.send(400, "勾選的訊息格式不正確", "text/plain")
-        picked = {int(n) for n in pick.split(",")} if pick else None
+        """表單 f：一段對話，或以換行分隔的多段對話；pick：只匯出這幾則（限單段對話）；
+        scope=1：改用 p（專案）與 m（月份）決定範圍。"""
+        pick, whole = args.get("pick", ""), args.get("scope") == "1"
+        if whole:
+            chosen = scope_groups(args)
+        else:
+            rels = list(dict.fromkeys(args.get("f", "").split()))
+            paths = [safe_file(rel) for rel in rels]
+            if not paths or None in paths:
+                return self.send(404, "找不到對話", "text/plain")
+            if len(paths) > EXPORT_MAX:
+                return self.send(413, f"一次最多匯出 {EXPORT_MAX} 段對話", "text/plain")
+            if pick and (len(paths) > 1 or not re.fullmatch(r"\d{1,6}(,\d{1,6})*", pick)):
+                return self.send(400, "勾選的訊息格式不正確", "text/plain")
+            chosen = with_subagents(paths, args)
+        picked = {int(n) for n in pick.split(",")} if pick and not whole else None
         level = args.get("level") if args.get("level") in bundle.LEVELS else "key"
         fmt = args.get("fmt") if args.get("fmt") in bundle.FORMATS else "md"
-        groups = []
-        for path in paths:
-            subs = subagent_notes(path.relative_to(ROOT).as_posix()) if args.get("sub") == "1" else []
-            groups.append([path, *(ROOT / rel for rel in subs)])
-        many = sum(map(len, groups)) > 1
-        writer = bundle.Writer(fmt, level, args.get("mask") != "0", args.get("title", ""), many)
+        limit = int(args["limit"]) if re.fullmatch(r"\d{1,9}", args.get("limit", "")) else bundle.AI_LIMIT
+        title = args.get("title", "")
+        if whole and not title:
+            title = " ".join(filter(None, (project_name(args.get("p", "")) or "全部專案", args.get("m", "")))) + " 對話整理"
+        many = whole or len(chosen) > 1
+        writer = bundle.Writer(fmt, level, args.get("mask") != "0", title, many, limit)
         try:
-            for group in sorted(groups, key=lambda g: first_stamp(g[0])):
-                for path in group:
-                    title, blocks = parse(path)
-                    name = f"子代理：{title}" if path.stem.endswith("-sub") else title
-                    writer.add(name, project_name(path.parent.name), blocks, picked if path == paths[0] else None)
+            for number, path in enumerate(chosen):
+                name, blocks = parse(path)
+                name = f"子代理：{name}" if path.stem.endswith("-sub") else name
+                keep = in_month(blocks, args.get("m", "")) if whole else picked if number == 0 else None
+                writer.add(name, project_name(path.parent.name), blocks, keep)
             if not writer.toc:
                 return self.send(400, "選到的內容沒有文字可以匯出；可改選「完整」", "text/plain")
-            return self.download(writer)
+            return self.download(*writer.output())
         finally:
             writer.close()
 
-    def download(self, writer):
-        chunks = writer.chunks()
-        first = next(chunks)  # 標題在這時定案，檔名才會正確
-        kind = "markdown" if writer.fmt == "md" else "plain"
+    def download(self, name, kind, chunks):
         self.send_response(200)
-        self.send_header("Content-Type", f"text/{kind}; charset=utf-8")
-        self.send_header(
-            "Content-Disposition",
-            f"attachment; filename=\"export.{writer.fmt}\"; filename*=UTF-8''{quote(writer.filename(), safe='')}",
-        )
+        self.send_header("Content-Type", kind)
+        plain = "export" + Path(name).suffix
+        self.send_header("Content-Disposition", f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         try:
-            self.wfile.write(first)
             for piece in chunks:
                 self.wfile.write(piece)
         except (BrokenPipeError, ConnectionResetError):
@@ -838,9 +987,13 @@ class Handler(BaseHTTPRequestHandler):
         deep = args.get("deep") == "1"
         tier = args.get("t") if args.get("t") in raw_store.TIERS else ""
         offset = int(args["o"]) if re.fullmatch(r"\d{1,6}", args.get("o", "")) else 0
-        _view.mask = not re.search(r"(?:^|;\s*)mask=0(?:;|$)", self.headers.get("Cookie", ""))
+        cookie = self.headers.get("Cookie", "")
+        _view.mask = not re.search(r"(?:^|;\s*)mask=0(?:;|$)", cookie)
+        _view.md = not re.search(r"(?:^|;\s*)md=0(?:;|$)", cookie)
         if url.path == "/healthz":
             return self.send(200, "ok", "text/plain")
+        if url.path == "/scope":
+            return self.send(200, json.dumps(scope_size(args)), "application/json")
         items = sessions()
         opts = {"month": month, "sort": sort, "deep": deep, "items": items}
         if url.path == "/":
