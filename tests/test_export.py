@@ -220,6 +220,13 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("<span>export", nav)
         self.assertEqual(nav.count('class="on"'), 1)
 
+    def test_paths_are_collapsible(self):
+        page = self.request("GET", f"/v?f={quote(self.rels[0])}")[1]
+        block = page.split('<details class="paths"')[1].split("</details>")[0]
+        self.assertIn("<summary>檔案路徑與相關訊息</summary>", block)
+        for label in ("原始", "精簡", "備份"):
+            self.assertIn(f"<b>{label}</b>", block)
+
     def test_sidebar_limit_keeps_current(self):
         items = [{"rel": f"p/2026-01-01_{i}.md", "proj": "p", "title": f"<題>{i}", "mtime": 1e9 - i} for i in range(130)]
         nav = server.nav_html(items, current="p/2026-01-01_120-sub.md")
