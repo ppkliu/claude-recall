@@ -65,6 +65,7 @@ ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").
 NAV_MAX = 100  # 側邊欄最多列出幾段對話，其餘在首頁看
 OPEN_FIRST = 20  # 對話頁預設展開幾則，其餘摺疊
 PREVIEW = 200  # 摺疊時顯示的開頭字數
+ONE_LINE = 90  # 一行約可顯示的半形字數，用來判斷訊息是否需要摺疊
 EXPORT_BODY = 1 << 18  # 匯出表單的大小上限
 EXPORT_MAX = 500  # 一次最多勾選幾段對話
 SYNC = threading.Lock()  # 同時只執行一個網頁觸發的同步
@@ -109,8 +110,11 @@ header select{background:var(--bg);color:var(--fg);border:1px solid var(--line);
 .exp form,.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 0}.exp select,.bar select,.bar input{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-size:13px}
 .exp:not([open])~.msgs .pick{display:none}
 .folds{position:sticky;top:var(--hh,52px);z-index:1;background:var(--bg);display:flex;gap:8px;align-items:center;padding:6px 0;font-size:13px}
-.h .fd{border:0;background:none;color:var(--dim);font-size:14px;padding:0 4px}.pv{display:none}
-.fold{border-bottom:1px solid var(--line);padding-bottom:6px;margin-bottom:6px}.fold .pv{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;cursor:pointer;color:var(--dim);font-size:14px;margin:2px 0 0 24px}
+.h .fd{flex:none;width:26px;height:26px;padding:0;border-radius:6px;background:var(--tag);display:inline-flex;align-items:center;justify-content:center}.h .fd:hover,.folds button:hover{border-color:var(--link);color:var(--link)}
+.one .fd,html.notools .onet .fd{visibility:hidden}.folds button{font-size:14px;padding:3px 12px;border-radius:6px;display:inline-flex;gap:8px;align-items:center}
+.cv{width:7px;height:7px;border:solid;border-width:0 2.5px 2.5px 0;transform:translateY(-2px) rotate(45deg)}.fold .fd .cv,.cv.r{transform:translateX(-2px) rotate(-45deg)}
+.pv{display:none}
+.fold{border-bottom:1px solid var(--line);padding-bottom:6px;margin-bottom:6px}.fold .pv{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;cursor:pointer;color:var(--dim);font-size:14px;margin:2px 0 0 34px}
 .bar{position:sticky;bottom:0;background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:8px 12px;margin-top:12px}.bar[hidden]{display:none}
 .deep{display:flex;flex-direction:column}.deep h3,main>h3{margin:22px 0 4px;font-size:16px}.deep h4{margin:12px 0 2px;font-size:14px}
 """
@@ -130,14 +134,16 @@ function label(){const o=document.getElementById('ord'),t=document.getElementByI
 function flip(cls,key,on,off){const v=C.toggle(cls);localStorage[key]=v?on:off;label();foldFirst()}
 // 對話頁的摺疊：預設只展開畫面最上面的 FIRST 則；摺疊的內容用 until-found 隱藏，瀏覽器的頁面搜尋仍找得到並自動展開
 const FIRST=__FIRST__,msgs=()=>[...document.querySelectorAll('.msgs .b')];
-function put(b,open){const c=b.querySelector('.c'),f=b.querySelector('.fd');b.classList.toggle('fold',!open);
+// 只有一行的訊息（工具呼叫隱藏時只看文字）摺疊後一樣高，所以一律展開、不顯示按鈕
+const single=b=>b.classList.contains('one')||C.contains('notools')&&b.classList.contains('onet');
+function put(b,open){open=open||single(b);const c=b.querySelector('.c'),f=b.querySelector('.fd');b.classList.toggle('fold',!open);
  if(open)c.removeAttribute('hidden');else c.setAttribute('hidden','until-found');
- f.textContent=open?'▾':'▸';f.title=open?'摺疊這一則':'展開這一則';f.setAttribute('aria-label',f.title);f.setAttribute('aria-expanded',open)}
+ f.title=open?'摺疊這一則':'展開這一則';f.setAttribute('aria-label',f.title);f.setAttribute('aria-expanded',open)}
 const seen=()=>msgs().filter(b=>!(C.contains('notools')&&b.classList.contains('onlytool')));
-function tally(){const t=document.getElementById('tally');if(!t)return;const s=seen();t.textContent=`共 ${s.length} 則，已展開 ${s.filter(b=>!b.classList.contains('fold')).length} 則`}
+function tally(){const t=document.getElementById('tally');if(!t)return;const s=seen();t.textContent=`共 ${s.length} 則，已摺疊 ${s.filter(b=>b.classList.contains('fold')).length} 則`}
 function tog(e){const b=e.closest('.b');put(b,b.classList.contains('fold'));tally()}
 function foldAll(open){msgs().forEach(b=>put(b,open));tally()}
-function foldFirst(){const s=seen();if(C.contains('rev'))s.reverse();s.slice(0,FIRST).forEach(b=>put(b,true));tally()}
+function foldFirst(){const s=seen();if(C.contains('rev'))s.reverse();s.forEach((b,i)=>{if(i<FIRST||single(b))put(b,true)});tally()}
 function foldInit(){msgs().forEach(b=>put(b,[...b.querySelectorAll('mark')].some(m=>!(C.contains('notools')&&m.closest('.t')))));foldFirst();
  addEventListener('beforematch',e=>{const b=e.target.closest('.b');if(b){put(b,true);tally()}})}
 function cp(text,btn){const ok=()=>{const o=btn.textContent;btn.textContent='已複製';setTimeout(()=>btn.textContent=o,1200)};
@@ -828,6 +834,16 @@ def preview(text):
     return words[:PREVIEW].rstrip() + "…" if len(words) > PREVIEW else words
 
 
+def one_line(rows):
+    """不需要摺疊的訊息加上的 class：one 全部只有一行；onet 不計工具呼叫時只有一行。一行以 ONE_LINE 個半形字寬為限。"""
+    rows = [r for r in rows if r.strip()]
+    words = [r for r in rows if not r.startswith(TOOL)]
+    for name, found in (("one", rows), ("onet", words)):
+        if len(found) <= 1 and sum(2 if ord(c) > 0x2E7F else 1 for r in found for c in r) <= ONE_LINE:
+            return f" {name}"
+    return ""
+
+
 def view(path, query):
     title, blocks = parse(path)
     pattern = re.compile(re.escape(esc(query)), re.I) if query else None
@@ -868,8 +884,8 @@ def view(path, query):
             else ""
         )
         groups[-1][1].append(
-            f'<div class="b{" onlytool" if only_tool else ""}" data-h="{esc(header)}">'
-            f'<div class="h{" q" if block["who"].startswith("Q") else ""}"><button class="fd" onclick="tog(this)"></button><input type="checkbox" class="pick" value="{index}" title="匯出這一則">{esc(header)} {tags}'
+            f'<div class="b{" onlytool" if only_tool else ""}{one_line(rows)}" data-h="{esc(header)}">'
+            f'<div class="h{" q" if block["who"].startswith("Q") else ""}"><button class="fd" onclick="tog(this)"><i class="cv"></i></button><input type="checkbox" class="pick" value="{index}" title="匯出這一則">{esc(header)} {tags}'
             f'<button onclick="cpb(this)">複製</button>{origin}</div>'
             f'<div class="pv" onclick="tog(this)" title="展開這一則">{esc(preview(shown(block["text"])))}</div>'
             f'<div class="c"><pre{" hidden" if pretty else ""}>{"".join(body).rstrip()}</pre>{pretty}</div></div>'
@@ -879,8 +895,8 @@ def view(path, query):
         for day, items in groups
     )
     folds = (
-        '<div class="folds"><button onclick="foldAll(true)">▾ 全部展開</button>'
-        '<button onclick="foldAll(false)">▸ 全部摺疊</button><span id="tally" class="dim"></span></div>'
+        '<div class="folds"><button onclick="foldAll(true)"><i class="cv"></i>全部展開</button>'
+        '<button onclick="foldAll(false)"><i class="cv r"></i>全部摺疊</button><span id="tally" class="dim"></span></div>'
     )
     return title, f'{head}{folds}<div class="msgs">{msgs}</div><script>foldInit()</script>'
 
