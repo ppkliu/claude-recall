@@ -23,6 +23,7 @@ Claude Code stores every session as JSON lines under `~/.claude/projects/`. Most
   - The sidebar lists conversation titles by last activity. Hover over one to see its full title, last update, start date and project. Use the project menu in the header to show one project only.
   - Drag the divider to resize the sidebar, or collapse it to a strip of icons. The width is remembered.
   - Inside a session, newest messages come first by default, with a button to switch.
+  - A session opens with the first 20 messages expanded. The rest are folded to their date, time and opening words. Expand or fold them one by one, or all at once.
   - Each session shows the paths of its raw log, its notes file, and its backup, with their sync times, in a section you can expand or collapse.
   - Every message links to its place in the raw log. The server decompresses only that part when you click it, so you can see the tool output the notes leave out.
 - **Search**: a SQLite FTS5 trigram index, so Chinese and English substrings both work, with the same results as a full scan. Filter by month or project, and sort by time or by relevance (BM25, with prompts and final answers weighted higher).
